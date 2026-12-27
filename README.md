@@ -25,7 +25,7 @@
 | `.env.example` | Шаблон `.env` для публикации/другой машины. |
 | `tests/test_bot.py` | 33 юнит-теста бота (`unittest`, без внешних зависимостей). |
 | `requirements.txt` | Пусто: `bot.py` использует только стандартную библиотеку Python 3.8+. |
-| `.github/workflows/bot-online.yml` | Запуск бота в облаке GitHub Actions без ПК (до ~5 ч 50 мин за запуск). |
+| `.github/workflows/bot-online.yml` | Облачный бот 24/7 на GitHub Actions: окно до ~5 ч 30 мин, затем само запускается следующее + cron-сторож каждые 6 часов. |
 | `.nojekyll` | Чтобы GitHub Pages отдавал статику как есть. |
 
 ## Mini App (`index.html`)
@@ -71,15 +71,19 @@ python bot.py --max-runtime 20700         # polling с автозавершен�
 python -m unittest discover -s tests -v   # 33 теста бота
 ```
 
-### Бот без ПК (GitHub Actions)
+### Бот 24/7 без ПК (GitHub Actions)
 
-- **Mini App (сайт) работает без ПК всегда** — он лежит на GitHub Pages: https://g0jor.github.io/bloom-for-tea/. Если у Лии уже есть сообщение с кнопкой **«Увидеть подарок»** (или прямая ссылка), сайт откроется даже с выключенным компьютером: кнопка открывает статичный сайт, а не обращается к боту.
-- **Сам бот** (ответ на `/start`) работает, пока запущен `python bot.py`. Чтобы он работал без ПК, в репозитории есть workflow **Bot online (cloud polling)**:
-  - токен хранится в GitHub Actions secret `BOT_TOKEN` (задаётся через `gh secret set BOT_TOKEN`, в код не попадает);
-  - запуск вручную: `gh workflow run bot-online.yml -f minutes=350` (или GitHub → Actions → «Bot online (cloud polling)» → Run workflow);
-  - бот отвечает мгновенно на серверах GitHub до ~5 ч 50 мин за один запуск (лимит GitHub Actions — 6 часов), затем запуск можно повторить;
-  - **важно:** локальный `python bot.py` на ПК в этот момент должен быть остановлен, иначе два polling конфликтуют (`409 Conflict`).
-- Для круглосуточного бота 24/7 без ПК и без ручных запусков нужен всегда работающий хостинг с webhook (например, Cloudflare Worker или PythonAnywhere) — это можно настроить отдельно.
+- **Mini App (сайт) работает без ПК всегда** — он лежит на GitHub Pages: https://g0jor.github.io/bloom-for-tea/. Кнопка **«Увидеть подарок»** в уже полученном сообщении открывает статичный сайт даже с выключенным компьютером.
+- **Сам бот работает 24/7 в облаке GitHub Actions** (workflow **Bot online (cloud polling 24/7)**):
+  - токен хранится в GitHub Actions secret `BOT_TOKEN` (в код и публичные логи не попадает);
+  - одно окно — до 5 ч 30 мин long polling; в конце окно само запускает следующее (через `GITHUB_TOKEN`, право `actions: write`), пауза на стыке ~10–30 секунд (Telegram придерживает апдейты, бот отвечает сразу после старта);
+  - каждые 6 часов cron-сторож перезапускает цепочку, если она прервалась;
+  - для публичных репозиториев GitHub Actions бесплатны;
+  - **важно:** локальный `python bot.py` на ПК должен быть остановлен, иначе два polling конфликтуют (`409 Conflict`).
+- Управление:
+  - статус: `gh run list --workflow bot-online.yml --limit 3`
+  - остановить цепочку: `gh workflow disable bot-online.yml`, затем отменить активный run в GitHub → Actions (или `gh run cancel <id>`);
+  - снова запустить: `gh workflow enable bot-online.yml` и `gh workflow run bot-online.yml -f minutes=330 -f chain=true`.
 
 Полезно знать:
 
@@ -139,4 +143,4 @@ GitHub Pages пересоберёт статику за ~30–60 секунд. `
 2. Нажми **«Увидеть подарок»** → откроется роза.
 3. Чтобы отправить приглашение в другой чат: `python bot.py --send <chat_id>` (человек должен был хотя бы раз нажать «Запустить» у бота).
 4. Токен и `WEBAPP_URL` хранятся только в локальном `.env`. Если у бота снова появится webhook и polling напишет `409 Conflict` — сними его: `python bot.py --delete-webhook`.
-5. Если выключаешь ПК на Новый год — заранее запусти бота в облаке: `gh workflow run bot-online.yml -f minutes=350` (и останови локальный `python bot.py`), либо отправь Лие прямую ссылку на анимацию `https://g0jor.github.io/bloom-for-tea/`.
+5. Бот уже работает 24/7 в облаке GitHub Actions — ПК можно выключать. Статус: GitHub → Actions → «Bot online (cloud polling 24/7)» или `gh run list --workflow bot-online.yml --limit 3`. Если понадобится остановить цепочку — см. раздел «Бот 24/7 без ПК».

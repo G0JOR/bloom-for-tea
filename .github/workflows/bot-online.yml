@@ -1,19 +1,23 @@
 name: Bot online (cloud polling 24/7)
 
-# Полностью бесплатный облачный бот без ПК:
+# Полностью бесплатный облачный бот без ПК (режим 24/7):
 #   - один запуск держит long polling до 5 ч 30 мин;
-#   - в конце запуск сам ставит следующий (chain=true) — бот работает 24/7;
+#   - в конце запуск сам ставит следующий (chain=true) — бот работает круглосуточно;
+#   - каждые 6 часов cron-сторож перезапускает цепочку, если она вдруг прервалась;
 #   - между окнами пауза ~10–30 секунд, Telegram придерживает сообщения и бот отвечает сразу после старта.
 #
-# Запуск вручную:
+# Запуск вручную (если цепочка остановлена):
 #   gh workflow run bot-online.yml -f minutes=330 -f chain=true
 # Остановить цепочку:
-#   gh workflow disable bot-online.yml  +  gh run cancel <id>  (или Actions → Cancel run)
+#   gh workflow disable bot-online.yml  +  отменить активный run (Actions → Cancel workflow / gh run cancel <id>)
 #
 # ВАЖНО: локальный `python bot.py` на компьютере должен быть остановлен, иначе два polling
 # будут конфликтовать (409 Conflict).
 
 on:
+  schedule:
+    # Сторож: каждые 6 часов (UTC) поднимает/продолжает цепочку, если она прервалась
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       minutes:
@@ -64,7 +68,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           WEBAPP_URL: https://g0jor.github.io/bloom-for-tea/
           PYTHONUNBUFFERED: "1"
-          MINUTES: ${{ inputs.minutes }}
+          MINUTES: ${{ inputs.minutes || '330' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -78,7 +82,7 @@ jobs:
           python bot.py --max-runtime $((MINUTES * 60))
 
       - name: Chain next 24/7 window
-        if: ${{ !inputs.check_only && inputs.chain }}
+        if: ${{ !inputs.check_only && (inputs.chain || github.event_name == 'schedule') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
