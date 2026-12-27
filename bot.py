@@ -315,18 +315,29 @@ def poll_loop(
     webapp_url: str,
     *,
     api: Optional[Callable[..., Any]] = None,
+    max_runtime: float = 0.0,
 ) -> None:
-    """Long polling getUpdates."""
+    """Long polling getUpdates. max_runtime > 0 — остановиться через N секунд (для GitHub Actions)."""
     call = api or api_call
+    deadline = time.monotonic() + max_runtime if max_runtime > 0 else None
     print("✨ Бот запущен. Открой чат с ботом в Telegram и нажми /start (Ctrl+C — остановить).")
     offset = 0
     while True:
+        poll_timeout = 30
+        wait_timeout = 40.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("⏱ Лимит времени работы истёк — выхожу (бот снова онлайн при следующем запуске).")
+                return
+            poll_timeout = int(min(30, max(1, remaining)))
+            wait_timeout = min(40.0, remaining + 5.0)
         try:
             updates = call(
                 token,
                 "getUpdates",
-                {"offset": offset, "timeout": 30, "allowed_updates": ["message", "edited_message", "callback_query"]},
-                40.0,
+                {"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "edited_message", "callback_query"]},
+                wait_timeout,
             )
         except TelegramError as exc:
             if exc.code == 409:
@@ -445,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--send", metavar="CHAT_ID", help="отправить приглашение с кнопкой «Увидеть подарок» в чат CHAT_ID")
     group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
     parser.add_argument("--dry-run", action="store_true", help="показать payload-ы сообщений и выйти (можно вместе с --send CHAT_ID)")
+    parser.add_argument("--max-runtime", type=float, default=0.0, metavar="SECONDS", help="для polling: выйти через N секунд (0 — без лимита; для GitHub Actions)")
     return parser
 
 
@@ -525,7 +537,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         me = api_call(token, "getMe")
         print(f"✅ Токен рабочий: @{me.get('username')} (id={me.get('id')})")
         print(f"✅ Mini App URL: {webapp_url}")
-        poll_loop(token, webapp_url)
+        poll_loop(token, webapp_url, max_runtime=args.max_runtime)
         return 0
 
     except ConfigError as exc:

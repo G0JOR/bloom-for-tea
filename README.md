@@ -23,8 +23,9 @@
 | `bot.py` | Telegram-бот на стандартной библиотеке Python (long polling, `/start` → приветствие + кнопка `web_app`, `/id`, настройка Menu Button, снятие webhook). |
 | `.env` | Локальные настройки (`BOT_TOKEN`, `WEBAPP_URL`, `BOT_USERNAME`). **Не коммитится** (в `.gitignore`). |
 | `.env.example` | Шаблон `.env` для публикации/другой машины. |
-| `tests/test_bot.py` | 32 юнит-теста бота (`unittest`, без внешних зависимостей). |
+| `tests/test_bot.py` | 33 юнит-теста бота (`unittest`, без внешних зависимостей). |
 | `requirements.txt` | Пусто: `bot.py` использует только стандартную библиотеку Python 3.8+. |
+| `.github/workflows/bot-online.yml` | Запуск бота в облаке GitHub Actions без ПК (до ~5 ч 50 мин за запуск). |
 | `.nojekyll` | Чтобы GitHub Pages отдавал статику как есть. |
 
 ## Mini App (`index.html`)
@@ -66,8 +67,19 @@ python bot.py --set-menu       # настроить только Menu Button
 python bot.py --delete-webhook # снять webhook (Livegram и т.п.), чтобы заработал long polling
 python bot.py --status         # показать конфигурацию (без секретов)
 python bot.py --dry-run --send 123456789  # показать готовые payload-ы, не обращаясь к Telegram
-python -m unittest discover -s tests -v   # 32 теста бота
+python bot.py --max-runtime 20700         # polling с автозавершением через N секунд (для облака)
+python -m unittest discover -s tests -v   # 33 теста бота
 ```
+
+### Бот без ПК (GitHub Actions)
+
+- **Mini App (сайт) работает без ПК всегда** — он лежит на GitHub Pages: https://g0jor.github.io/bloom-for-tea/. Если у Лии уже есть сообщение с кнопкой **«Увидеть подарок»** (или прямая ссылка), сайт откроется даже с выключенным компьютером: кнопка открывает статичный сайт, а не обращается к боту.
+- **Сам бот** (ответ на `/start`) работает, пока запущен `python bot.py`. Чтобы он работал без ПК, в репозитории есть workflow **Bot online (cloud polling)**:
+  - токен хранится в GitHub Actions secret `BOT_TOKEN` (задаётся через `gh secret set BOT_TOKEN`, в код не попадает);
+  - запуск вручную: `gh workflow run bot-online.yml -f minutes=350` (или GitHub → Actions → «Bot online (cloud polling)» → Run workflow);
+  - бот отвечает мгновенно на серверах GitHub до ~5 ч 50 мин за один запуск (лимит GitHub Actions — 6 часов), затем запуск можно повторить;
+  - **важно:** локальный `python bot.py` на ПК в этот момент должен быть остановлен, иначе два polling конфликтуют (`409 Conflict`).
+- Для круглосуточного бота 24/7 без ПК и без ручных запусков нужен всегда работающий хостинг с webhook (например, Cloudflare Worker или PythonAnywhere) — это можно настроить отдельно.
 
 Полезно знать:
 
@@ -127,3 +139,4 @@ GitHub Pages пересоберёт статику за ~30–60 секунд. `
 2. Нажми **«Увидеть подарок»** → откроется роза.
 3. Чтобы отправить приглашение в другой чат: `python bot.py --send <chat_id>` (человек должен был хотя бы раз нажать «Запустить» у бота).
 4. Токен и `WEBAPP_URL` хранятся только в локальном `.env`. Если у бота снова появится webhook и polling напишет `409 Conflict` — сними его: `python bot.py --delete-webhook`.
+5. Если выключаешь ПК на Новый год — заранее запусти бота в облаке: `gh workflow run bot-online.yml -f minutes=350` (и останови локальный `python bot.py`), либо отправь Лие прямую ссылку на анимацию `https://g0jor.github.io/bloom-for-tea/`.

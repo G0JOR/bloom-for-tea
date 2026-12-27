@@ -290,6 +290,16 @@ class BotTestCase(unittest.TestCase):
         msg = bot.explain_telegram_error(err)
         self.assertIn("python bot.py --delete-webhook", msg)
 
+    def test_poll_loop_stops_after_max_runtime(self):
+        api = FakeApi({"getUpdates": []})
+        out = io.StringIO()
+        with mock.patch.object(bot.time, "sleep", return_value=None):
+            with redirect_stdout(out):
+                bot.poll_loop(TOKEN, URL, api=api, max_runtime=0.05)
+        self.assertGreaterEqual(len(api.methods()), 1)
+        self.assertEqual(set(api.methods()), {"getUpdates"})
+        self.assertIn("Лимит времени работы истёк", out.getvalue())
+
     # ── CLI ────────────────────────────────────────────────────────
     def test_main_status_hides_token(self):
         os.environ["BOT_TOKEN"] = TOKEN

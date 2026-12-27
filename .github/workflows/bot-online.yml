@@ -1,0 +1,67 @@
+name: Bot online (cloud polling)
+
+# Запуск вручную: GitHub → Actions → «Bot online (cloud polling)» → Run workflow
+# или из терминала: gh workflow run bot-online.yml -f minutes=340
+#
+# Бот работает на серверах GitHub без твоего ПК. Пока job активен — бот отвечает на /start
+# мгновенно. Максимум ~5 ч 50 мин за один запуск (лимит GitHub Actions — 6 часов).
+# ВАЖНО: локальный `python bot.py` на компьютере должен быть остановлен, иначе два polling
+# будут конфликтовать (409 Conflict).
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Держать бота онлайн N минут (1..350)"
+        required: false
+        default: "340"
+      check_only:
+        description: "Только проверить токен (getMe) и выйти"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bot-online
+  cancel-in-progress: true
+
+jobs:
+  poll:
+    name: Telegram long polling
+    runs-on: ubuntu-latest
+    timeout-minutes: 356
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check token (getMe)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: python bot.py --get-me
+
+      - name: Run bot in cloud
+        if: ${{ !inputs.check_only }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WEBAPP_URL: https://g0jor.github.io/bloom-for-tea/
+          PYTHONUNBUFFERED: "1"
+          MINUTES: ${{ inputs.minutes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]]; then
+            echo "minutes must be an integer"; exit 1
+          fi
+          if [ "$MINUTES" -lt 1 ] || [ "$MINUTES" -gt 350 ]; then
+            echo "minutes must be between 1 and 350"; exit 1
+          fi
+          echo "Bot will be online for ${MINUTES} min (until GitHub cancels or time runs out)..."
+          python bot.py --max-runtime $((MINUTES * 60))
