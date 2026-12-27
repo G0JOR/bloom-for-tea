@@ -5,7 +5,7 @@
 редактора `bloom.py — main()` с «настоящим» кодом этой розы (`petal`, `shade`, `render`, `dissolve`, `main`).
 Через ~10.6 секунды роза рассыпается на частицы, гаснет и цикл повторяется каждые 15 секунд.
 
-**Живая версия (GitHub Pages):** https://gevorikik.github.io/bloom-for-tea/
+**Живая версия (GitHub Pages):** https://g0jor.github.io/bloom-for-tea/
 
 ## Состав проекта
 
@@ -73,7 +73,7 @@ python -m unittest discover -s tests -v   # 26 тестов бота
 
    ```dotenv
    BOT_TOKEN=123456789:AA...твой_токен...
-   WEBAPP_URL=https://gevorikik.github.io/bloom-for-tea/
+   WEBAPP_URL=https://g0jor.github.io/bloom-for-tea/
    ```
 
 3. Один раз настрой бота (проверит токен, поставит команды и Menu Button, сохранит `BOT_USERNAME`):
@@ -99,8 +99,8 @@ python -m unittest discover -s tests -v   # 26 тестов бота
 
 ## Деплой (GitHub Pages)
 
-Сайт уже задеплоен из ветки `main` публичного репозитория `Gevorikik/bloom-for-tea`:
-https://gevorikik.github.io/bloom-for-tea/
+Сайт уже задеплоен из ветки `main` публичного репозитория `G0JOR/bloom-for-tea`:
+https://g0jor.github.io/bloom-for-tea/
 
 Обновить сайт после правок `index.html`:
 

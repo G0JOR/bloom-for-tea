@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 import bot  # noqa: E402
 
-URL = "https://gevorikik.github.io/bloom-for-tea/"
+URL = "https://g0jor.github.io/bloom-for-tea/"
 TOKEN = "123456:TEST_TOKEN_NOT_REAL"
 
 
