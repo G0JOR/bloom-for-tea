@@ -898,19 +898,6 @@
       ctx.fillStyle = colorLUT[ci];
       ctx.fillText(ch, px, py);
     }
-
-    /* Small chartreuse heart of the rose, like in the reference */
-    if (!dissolving && bloom > 0.35) {
-      const hy = 0.17;
-      const y2c = hy * cosP;
-      const z2c = hy * sinP;
-      const perspC = CAMERA_DIST / (CAMERA_DIST - z2c);
-      const pcy = cy - y2c * perspC * scalePx;
-      ctx.globalAlpha = globalAlpha * smoothstep((bloom - 0.35) / 0.4);
-      ctx.fillStyle = '#e9f08e';
-      ctx.font = '700 ' + (fontPx * 1.5).toFixed(2) + 'px ' + MONO_FONT;
-      ctx.fillText('°', cx, pcy);
-    }
     ctx.globalAlpha = 1;
 
     /* Copy sharp layer into the two glow layers (CSS blur does the rest) */
