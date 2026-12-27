@@ -4,7 +4,7 @@ bloom-for-tea — Telegram-бот для Mini App «Для тебя Лия 🌸�
 
 Сценарий:
   /start (или любое сообщение в личке) → «Добро пожаловать, госпожа💝 что вы желаете?»
-  + inline-кнопка «Увидеть подарок» → открывает Mini App с розой.
+  + inline-кнопки «Увидеть подарок» (роза) и «Секрет» (secret.html?view=secret).
 
 Работает только на стандартной библиотеке Python 3.8+ (без pip-зависимостей).
 Токен берётся из переменных окружения или из файла .env рядом со скриптом.
@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
@@ -40,6 +41,7 @@ ENV_PATH = ROOT / ".env"
 OFFER_TEXT_PLAIN = "Добро пожаловать, госпожа💝 что вы желаете?"
 OFFER_TEXT_HTML = f"<b>{OFFER_TEXT_PLAIN}</b>"
 OFFER_BUTTON_TEXT = "Увидеть подарок"
+SECRET_BUTTON_TEXT = "Секрет"
 MENU_BUTTON_TEXT = "Увидеть подарок"
 
 BOT_COMMANDS: List[Dict[str, str]] = [
@@ -186,6 +188,14 @@ def explain_telegram_error(exc: TelegramError) -> str:
 
 
 # ── Логика подарка ──────────────────────────────────────────────────
+def secret_view_url(webapp_url: str) -> str:
+    """URL второго экрана: тот же Mini App с ?view=secret (существующие query сохраняются)."""
+    parts = urlsplit(webapp_url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["view"] = "secret"
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
 def build_offer_message(
     chat_id: Any,
     webapp_url: str,
@@ -195,16 +205,21 @@ def build_offer_message(
     """
     Приглашение для Лии:
       «Добро пожаловать, госпожа💝 что вы желаете?» (жирный HTML)
-      + inline-кнопка «Увидеть подарок» с web_app: {url: WEBAPP_URL}.
-    В группах Telegram не показывает web_app-кнопки, поэтому там используем обычную url-кнопку.
+      + ряд из двух inline-кнопок:
+          «Увидеть подарок» → web_app: {url: WEBAPP_URL}
+          «Секрет»          → web_app: {url: WEBAPP_URL?view=secret}
+    В группах Telegram не показывает web_app-кнопки, поэтому там используем обычные url-кнопки.
     """
     if not webapp_url.startswith("https://"):
         raise ConfigError("WEBAPP_URL должен начинаться с https://")
 
+    secret_url = secret_view_url(webapp_url)
     if private_chat:
-        button: Dict[str, Any] = {"text": OFFER_BUTTON_TEXT, "web_app": {"url": webapp_url}}
+        offer_button: Dict[str, Any] = {"text": OFFER_BUTTON_TEXT, "web_app": {"url": webapp_url}}
+        secret_button: Dict[str, Any] = {"text": SECRET_BUTTON_TEXT, "web_app": {"url": secret_url}}
     else:
-        button = {"text": OFFER_BUTTON_TEXT, "url": webapp_url}
+        offer_button = {"text": OFFER_BUTTON_TEXT, "url": webapp_url}
+        secret_button = {"text": SECRET_BUTTON_TEXT, "url": secret_url}
 
     return (
         "sendMessage",
@@ -212,7 +227,7 @@ def build_offer_message(
             "chat_id": chat_id,
             "text": OFFER_TEXT_HTML,
             "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": [[button]]},
+            "reply_markup": {"inline_keyboard": [[offer_button, secret_button]]},
         },
     )
 

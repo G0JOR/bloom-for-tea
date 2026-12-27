@@ -18,10 +18,12 @@ if str(ROOT) not in sys.path:
 import bot  # noqa: E402
 
 URL = "https://g0jor.github.io/bloom-for-tea/"
+SECRET_URL = URL + "?view=secret"
 TOKEN = "123456:TEST_TOKEN_NOT_REAL"
 GREETING = "Добро пожаловать, госпожа💝 что вы желаете?"
 GREETING_HTML = f"<b>{GREETING}</b>"
 BUTTON = "Увидеть подарок"
+SECRET_BUTTON = "Секрет"
 
 
 def make_message(text: str, chat_id: int = 777, chat_type: str = "private", user_id: int = 42) -> dict:
@@ -87,7 +89,15 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(bot.OFFER_TEXT_PLAIN, GREETING)
         self.assertEqual(bot.OFFER_TEXT_HTML, GREETING_HTML)
         self.assertEqual(bot.OFFER_BUTTON_TEXT, BUTTON)
+        self.assertEqual(bot.SECRET_BUTTON_TEXT, SECRET_BUTTON)
         self.assertEqual(bot.MENU_BUTTON_TEXT, BUTTON)
+
+    def test_secret_view_url_preserves_existing_query(self):
+        self.assertEqual(bot.secret_view_url(URL), SECRET_URL)
+        self.assertEqual(
+            bot.secret_view_url("https://example.com/app/?foo=1&x=2#frag"),
+            "https://example.com/app/?foo=1&x=2&view=secret#frag",
+        )
 
     def test_build_offer_message_private(self):
         method, payload = bot.build_offer_message(123, URL)
@@ -98,14 +108,19 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(payload["parse_mode"], "HTML")
         keyboard = payload["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(keyboard), 1)
-        self.assertEqual(len(keyboard[0]), 1)
+        self.assertEqual(len(keyboard[0]), 2)
         self.assertEqual(keyboard[0][0], {"text": BUTTON, "web_app": {"url": URL}})
+        self.assertEqual(keyboard[0][1], {"text": SECRET_BUTTON, "web_app": {"url": SECRET_URL}})
 
     def test_build_offer_message_group_uses_url_button(self):
         _, payload = bot.build_offer_message(-100123, URL, private_chat=False)
-        button = payload["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button, {"text": BUTTON, "url": URL})
-        self.assertNotIn("web_app", button)
+        row = payload["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(row, [
+            {"text": BUTTON, "url": URL},
+            {"text": SECRET_BUTTON, "url": SECRET_URL},
+        ])
+        self.assertNotIn("web_app", row[0])
+        self.assertNotIn("web_app", row[1])
 
     def test_build_offer_message_requires_https(self):
         with self.assertRaises(bot.ConfigError):
@@ -120,8 +135,10 @@ class BotTestCase(unittest.TestCase):
         payload = api.payloads("sendMessage")[0]
         self.assertEqual(payload["chat_id"], 555)
         self.assertEqual(payload["text"], GREETING_HTML)
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["text"], BUTTON)
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], URL)
+        row = payload["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(row[0]["text"], BUTTON)
+        self.assertEqual(row[0]["web_app"]["url"], URL)
+        self.assertEqual(row[1], {"text": SECRET_BUTTON, "web_app": {"url": SECRET_URL}})
         self.assertEqual(result["message_id"], 101)
 
     # ── команды и апдейты ──────────────────────────────────────────
@@ -131,7 +148,9 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(api.methods(), ["sendMessage"])
         payload = api.payloads("sendMessage")[0]
         self.assertEqual(payload["text"], GREETING_HTML)
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], URL)
+        row = payload["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(row[0]["web_app"]["url"], URL)
+        self.assertEqual(row[1]["web_app"]["url"], SECRET_URL)
 
     def test_start_with_deeplink_and_bot_username(self):
         api = FakeApi()
@@ -167,8 +186,11 @@ class BotTestCase(unittest.TestCase):
 
         bot.handle_update(TOKEN, URL, make_message("/start", chat_id=-1001, chat_type="supergroup"), api=api)
         self.assertEqual(api.methods(), ["sendMessage"])
-        button = api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button, {"text": BUTTON, "url": URL})
+        row = api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(row, [
+            {"text": BUTTON, "url": URL},
+            {"text": SECRET_BUTTON, "url": SECRET_URL},
+        ])
 
     def test_callback_query_answered_and_offer_sent(self):
         api = FakeApi()
@@ -323,7 +345,9 @@ class BotTestCase(unittest.TestCase):
         text = out.getvalue()
         self.assertIn(GREETING, text)
         self.assertIn(BUTTON, text)
+        self.assertIn(SECRET_BUTTON, text)
         self.assertIn('"web_app": {"url": "' + URL + '"}', text)
+        self.assertIn('"web_app": {"url": "' + SECRET_URL + '"}', text)
         self.assertIn("setChatMenuButton", text)
 
     def test_main_send_success(self):
@@ -339,7 +363,11 @@ class BotTestCase(unittest.TestCase):
         payload = api.payloads("sendMessage")[0]
         self.assertEqual(payload["chat_id"], 12345)
         self.assertEqual(payload["text"], GREETING_HTML)
-        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0], {"text": BUTTON, "web_app": {"url": URL}})
+        row = payload["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual(row, [
+            {"text": BUTTON, "web_app": {"url": URL}},
+            {"text": SECRET_BUTTON, "web_app": {"url": SECRET_URL}},
+        ])
         self.assertIn("message_id=101", out.getvalue())
 
     def test_main_setup_success_writes_username(self):
