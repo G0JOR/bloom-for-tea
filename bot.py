@@ -179,9 +179,8 @@ def explain_telegram_error(exc: TelegramError) -> str:
         return "❌ 404 Not Found: проверь BOT_TOKEN (или адрес метода)."
     if exc.code == 409:
         return (
-            "❌ 409 Conflict: у бота установлен webhook или запущен второй polling. "
-            "Для polling удали webhook: getUpdates перестанет конфликтовать после "
-            "`deleteWebhook` (например, curl https://api.telegram.org/bot<TOKEN>/deleteWebhook)."
+            "❌ 409 Conflict: у бота активен webhook или запущен второй polling. "
+            "Сними webhook командой: python bot.py --delete-webhook"
         )
     if exc.code == 400:
         return f"❌ 400 Bad Request: {exc.description}"
@@ -376,6 +375,15 @@ def poll_loop(
 
 
 # ── Настройка бота ──────────────────────────────────────────────────
+def delete_webhook(token: str, *, api: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """Снять webhook (например, от Livegram), чтобы заработал long polling."""
+    call = api or api_call
+    info = call(token, "getWebhookInfo")
+    had_webhook = bool(info.get("url")) if isinstance(info, dict) else False
+    result = call(token, "deleteWebhook", {"drop_pending_updates": False})
+    return {"had_webhook": had_webhook, "result": result}
+
+
 def setup_bot(
     token: str,
     webapp_url: str,
@@ -383,11 +391,13 @@ def setup_bot(
     api: Optional[Callable[..., Any]] = None,
     env_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """getMe → setMyCommands → setChatMenuButton (WebApp) → сохранить BOT_USERNAME в .env."""
+    """getMe → getWebhookInfo → setMyCommands → setChatMenuButton (WebApp) → сохранить BOT_USERNAME в .env."""
     call = api or api_call
     target_env = env_path or ENV_PATH
     me = call(token, "getMe")
     username = str(me.get("username") or "")
+    hook = call(token, "getWebhookInfo")
+    webhook_active = bool(hook.get("url")) if isinstance(hook, dict) else False
 
     call(token, "setMyCommands", {"commands": BOT_COMMANDS})
     call(
@@ -411,6 +421,7 @@ def setup_bot(
         "first_name": me.get("first_name"),
         "webapp_url": webapp_url,
         "menu_button": MENU_BUTTON_TEXT,
+        "webhook_active": webhook_active,
     }
 
 
@@ -454,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--get-me", action="store_true", help="проверить токен через getMe")
     group.add_argument("--setup", action="store_true", help="getMe + команды + Menu Button + сохранить username")
     group.add_argument("--set-menu", action="store_true", help="настроить только Menu Button (WebApp)")
+    group.add_argument("--delete-webhook", action="store_true", help="снять webhook, чтобы заработал long polling")
     group.add_argument("--send", metavar="CHAT_ID", help="отправить два сообщения с кнопкой «открыть» в чат CHAT_ID")
     group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
     parser.add_argument("--dry-run", action="store_true", help="показать payload-ы сообщений и выйти (можно вместе с --send CHAT_ID)")
@@ -461,6 +473,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     load_env(ENV_PATH)
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -488,6 +505,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"✅ Токен рабочий: @{me.get('username')} (id={me.get('id')}, name={me.get('first_name', '')})")
             return 0
 
+        if args.delete_webhook:
+            res = delete_webhook(token)
+            if res["had_webhook"]:
+                print("✅ Webhook снят — теперь long polling работает. Запусти: python bot.py")
+            else:
+                print("✅ Webhook не был установлен — long polling и так доступен.")
+            return 0
+
         if args.setup:
             webapp_url = get_webapp_url()
             info = setup_bot(token, webapp_url)
@@ -495,6 +520,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"✅ Mini App URL: {webapp_url}")
             print(f"✅ Menu Button: WebApp «{MENU_BUTTON_TEXT}»")
             print("✅ Команды: /start, /help, /id")
+            if info.get("webhook_active"):
+                print("⚠️ У бота активен webhook (например, Livegram) — он мешает polling. Сними: python bot.py --delete-webhook")
             print(f"👉 Открой бота: https://t.me/{info['username']}")
             print("Дальше: запусти `python bot.py` и нажми /start (или сразу `python bot.py --send <chat_id>`).")
             return 0

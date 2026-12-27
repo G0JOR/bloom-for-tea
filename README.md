@@ -5,7 +5,8 @@
 редактора `bloom.py — main()` с «настоящим» кодом этой розы (`petal`, `shade`, `render`, `dissolve`, `main`).
 Через ~10.6 секунды роза рассыпается на частицы, гаснет и цикл повторяется каждые 15 секунд.
 
-**Живая версия (GitHub Pages):** https://g0jor.github.io/bloom-for-tea/
+**Живая версия (GitHub Pages):** https://g0jor.github.io/bloom-for-tea/  
+**Бот в Telegram:** https://t.me/G0jors_bot
 
 ## Состав проекта
 
@@ -15,7 +16,7 @@
 | `bot.py` | Telegram-бот на стандартной библиотеке Python (long polling, `/start`, `/help`, `/id`, кнопки `web_app`, настройка Menu Button). |
 | `.env` | Локальные настройки (`BOT_TOKEN`, `WEBAPP_URL`, `BOT_USERNAME`). **Не коммитится** (в `.gitignore`). |
 | `.env.example` | Шаблон `.env` для публикации/другой машины. |
-| `tests/test_bot.py` | 26 юнит-тестов бота (`unittest`, без внешних зависимостей). |
+| `tests/test_bot.py` | 32 юнит-теста бота (`unittest`, без внешних зависимостей). |
 | `requirements.txt` | Пусто: `bot.py` использует только стандартную библиотеку Python 3.8+. |
 | `.nojekyll` | Чтобы GitHub Pages отдавал статику как есть. |
 
@@ -51,9 +52,10 @@ python bot.py --setup          # getMe + команды /start,/help,/id + Menu 
 python bot.py --send 123456789 # отправить 2 сообщения с кнопкой «открыть» в чат CHAT_ID
 python bot.py --get-me         # проверить BOT_TOKEN
 python bot.py --set-menu       # настроить только Menu Button
+python bot.py --delete-webhook # снять webhook (Livegram и т.п.), чтобы заработал long polling
 python bot.py --status         # показать конфигурацию (без секретов)
 python bot.py --dry-run --send 123456789  # показать готовые payload-ы, не обращаясь к Telegram
-python -m unittest discover -s tests -v   # 26 тестов бота
+python -m unittest discover -s tests -v   # 32 теста бота
 ```
 
 В самом чате с ботом:
@@ -82,13 +84,19 @@ python -m unittest discover -s tests -v   # 26 тестов бота
    python bot.py --setup
    ```
 
-4. Запусти бота:
+4. Если у бота ранее был подключён webhook (например, Livegram) — сними его, иначе long polling получит `409 Conflict`:
+
+   ```powershell
+   python bot.py --delete-webhook
+   ```
+
+5. Запусти бота:
 
    ```powershell
    python bot.py
    ```
 
-5. Открой чат с ботом → `/start` → кнопка **«открыть»** (или Menu Button) → откроется роза.
+6. Открой чат с ботом → `/start` → кнопка **«открыть»** (или Menu Button) → откроется роза.
    Чтобы отправить сообщение другому человеку (например, Лие), запусти:
 
    ```powershell
@@ -113,8 +121,8 @@ git push
 GitHub Pages сам пересоберёт статику за ~30–60 секунд. `.env` и `tests/` в репозиторий не попадают
 (достаточно `.env` в `.gitignore`).
 
-## Чеклист ручных действий (без них бот не запустится)
+## Чеклист (что осталось вручную)
 
-1. **Получить `BOT_TOKEN` у [@BotFather](https://t.me/BotFather)** (`/newbot` или `/token`) и вписать в `.env`. В системе токена нет — поэтому `getMe`, настройка Menu Button и отправка сообщения пока не выполнялись автоматически.
-2. После вставки токена выполнить: `python bot.py --setup`, затем `python bot.py --send <chat_id>` (или запустить `python bot.py` и нажать `/start` в Telegram).
-3. Если Mini App не открывается по HTTPS — проверить, что в `@BotFather` / настройках бота URL совпадает с `WEBAPP_URL` (Menu Button и inline-кнопка `web_app` требуют именно `https://`).
+1. Открой бота [@G0jors_bot](https://t.me/G0jors_bot) → нажми **/start** (или кнопку «Для тебя Лия 🌸» слева от поля ввода) → придут два сообщения с кнопкой **«открыть»**.
+2. Чтобы отправить те же сообщения Лие, узнай `chat_id` (команда `/id` в чате с ботом) и выполни: `python bot.py --send <chat_id>`.
+3. Токен и `WEBAPP_URL` хранятся только в локальном `.env` (он в `.gitignore` и не попадает в публичный репозиторий). Если у бота снова появится webhook (Livegram и т.п.) и polling напишет `409 Conflict` — сними его: `python bot.py --delete-webhook`.

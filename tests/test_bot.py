@@ -45,6 +45,8 @@ class FakeApi:
             response = self.responses[method]
             return response(payload) if callable(response) else response
         self.next_id += 1
+        if method == "getWebhookInfo":
+            return {"url": "", "pending_update_count": 0}
         if method == "sendMessage":
             return {"message_id": self.next_id, "chat": {"id": (payload or {}).get("chat_id")}}
         return True
@@ -200,7 +202,8 @@ class BotTestCase(unittest.TestCase):
 
         self.assertEqual(info["username"], "bloom_test_bot")
         self.assertEqual(info["webapp_url"], URL)
-        self.assertEqual(api.methods(), ["getMe", "setMyCommands", "setChatMenuButton"])
+        self.assertFalse(info["webhook_active"])
+        self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
 
         commands = api.payloads("setMyCommands")[0]["commands"]
         self.assertEqual([c["command"] for c in commands], ["start", "help", "id"])
@@ -220,6 +223,32 @@ class BotTestCase(unittest.TestCase):
         bot.set_menu_button(TOKEN, URL, api=api)
         self.assertEqual(api.methods(), ["setChatMenuButton"])
         self.assertEqual(api.payloads("setChatMenuButton")[0]["menu_button"]["web_app"]["url"], URL)
+
+    def test_delete_webhook_when_active(self):
+        api = FakeApi({"getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret", "pending_update_count": 0}, "deleteWebhook": True})
+        res = bot.delete_webhook(TOKEN, api=api)
+        self.assertTrue(res["had_webhook"])
+        self.assertEqual(api.methods(), ["getWebhookInfo", "deleteWebhook"])
+        self.assertEqual(api.payloads("deleteWebhook")[0], {"drop_pending_updates": False})
+
+    def test_delete_webhook_when_none(self):
+        api = FakeApi({"deleteWebhook": True})
+        res = bot.delete_webhook(TOKEN, api=api)
+        self.assertFalse(res["had_webhook"])
+        self.assertEqual(api.methods(), ["getWebhookInfo", "deleteWebhook"])
+
+    def test_setup_reports_active_webhook(self):
+        api = FakeApi({
+            "getMe": {"id": 999, "username": "bloom_test_bot"},
+            "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
+        })
+        info = bot.setup_bot(TOKEN, URL, api=api, env_path=self.tmp_path / ".env")
+        self.assertTrue(info["webhook_active"])
+
+    def test_explain_error_409_mentions_delete_webhook(self):
+        err = bot.TelegramError("getUpdates", "Conflict: can't use getUpdates method while webhook is active", 409)
+        msg = bot.explain_telegram_error(err)
+        self.assertIn("python bot.py --delete-webhook", msg)
 
     # ── .env / конфиг ──────────────────────────────────────────────
     def test_env_loader_and_priority(self):
@@ -308,9 +337,39 @@ class BotTestCase(unittest.TestCase):
             with redirect_stdout(out):
                 code = bot.main(["--setup"])
         self.assertEqual(code, 0)
-        self.assertEqual(api.methods(), ["getMe", "setMyCommands", "setChatMenuButton"])
+        self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
         self.assertIn("BOT_USERNAME=bloom_test_bot", env_file.read_text(encoding="utf-8"))
         self.assertIn("https://t.me/bloom_test_bot", out.getvalue())
+
+    def test_main_setup_warns_about_active_webhook(self):
+        os.environ["BOT_TOKEN"] = TOKEN
+        os.environ["WEBAPP_URL"] = URL
+        bot.ENV_PATH = self.tmp_path / ".env"
+        api = FakeApi({
+            "getMe": {"id": 999, "username": "bloom_test_bot"},
+            "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
+        })
+        out = io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out):
+                code = bot.main(["--setup"])
+        self.assertEqual(code, 0)
+        self.assertIn("webhook", out.getvalue().lower())
+        self.assertIn("--delete-webhook", out.getvalue())
+
+    def test_main_delete_webhook(self):
+        os.environ["BOT_TOKEN"] = TOKEN
+        api = FakeApi({
+            "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
+            "deleteWebhook": True,
+        })
+        out = io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out):
+                code = bot.main(["--delete-webhook"])
+        self.assertEqual(code, 0)
+        self.assertEqual(api.methods(), ["getWebhookInfo", "deleteWebhook"])
+        self.assertIn("Webhook снят", out.getvalue())
 
     def test_main_missing_token_is_friendly(self):
         err = io.StringIO()
