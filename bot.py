@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""
+bloom-for-tea — Telegram-бот для Mini App «для тебя 🌸».
+
+Работает только на стандартной библиотеке Python 3.8+ (без pip-зависимостей).
+Токен берётся из переменных окружения или из файла .env рядом со скриптом.
+
+Команды:
+    python bot.py                  запустить бота (long polling)
+    python bot.py --get-me         проверить BOT_TOKEN через getMe
+    python bot.py --setup          getMe + команды + Menu Button + сохранить username
+    python bot.py --set-menu       настроить только Menu Button (WebApp)
+    python bot.py --send CHAT_ID   отправить «смотри что есть для тебя» + «для тебя 🌸»
+                                   с inline-кнопкой «открыть» (web_app)
+    python bot.py --status         показать текущую конфигурацию (без секретов)
+    python bot.py --dry-run        показать готовые payload-ы, не обращаясь к Telegram
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parent
+ENV_PATH = ROOT / ".env"
+
+# ── Тексты сообщений (как в переписке из видео, но уже для Лии) ────
+GIFT_LINE_1 = "смотри что есть для тебя"
+GIFT_LINE_2_HTML = "<i>Для тебя Лия 🌸</i>"
+GIFT_LINE_2_PLAIN = "Для тебя Лия 🌸"
+BUTTON_TEXT = "открыть"
+MENU_BUTTON_TEXT = "Для тебя Лия 🌸"
+
+HELP_TEXT = (
+    "Для тебя Лия 🌸\n\n"
+    "/start — показать «Для тебя Лия 🌸» с кнопкой «открыть»\n"
+    "/id — узнать chat_id (нужен для команды python bot.py --send)\n"
+    "/help — эта подсказка"
+)
+
+BOT_COMMANDS: List[Dict[str, str]] = [
+    {"command": "start", "description": "Для тебя Лия 🌸"},
+    {"command": "help", "description": "как открыть 🌸"},
+    {"command": "id", "description": "показать chat_id"},
+]
+
+TRIGGER_WORDS = ("для тебя", "🌸", "открыть", "открывай", "покажи")
+
+
+class ConfigError(RuntimeError):
+    """Не хватает настройки в .env / окружении."""
+
+
+class TelegramError(RuntimeError):
+    """Ошибка Telegram Bot API."""
+
+    def __init__(
+        self,
+        method: str,
+        description: str,
+        code: Optional[int] = None,
+        parameters: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(f"{method}: {description}")
+        self.method = method
+        self.description = description
+        self.code = code
+        self.parameters = parameters or {}
+
+
+# ── .env ────────────────────────────────────────────────────────────
+def load_env(path: Path = ENV_PATH) -> None:
+    """Загрузить KEY=VALUE из .env, не перетирая уже заданные env-переменные."""
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def set_env_value(key: str, value: str, path: Path = ENV_PATH) -> None:
+    """Аккуратно обновить одну строку в .env (создать файл, если его нет)."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    prefix = key + "="
+    updated: List[str] = []
+    replaced = False
+    for line in lines:
+        if line.strip().startswith(prefix):
+            updated.append(prefix + value)
+            replaced = True
+        else:
+            updated.append(line)
+    if not replaced:
+        updated.append(prefix + value)
+    path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+
+def get_token() -> str:
+    token = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        raise ConfigError(
+            "BOT_TOKEN не задан. Получи токен у @BotFather и впиши его в .env: "
+            "BOT_TOKEN=123456:ABC… (файл .env лежит рядом с bot.py)."
+        )
+    if ":" not in token:
+        raise ConfigError("BOT_TOKEN выглядит некорректно (ожидается формат 123456:ABC…).")
+    return token
+
+
+def get_webapp_url() -> str:
+    url = (os.environ.get("WEBAPP_URL") or "").strip()
+    if not url:
+        raise ConfigError(
+            "WEBAPP_URL не задан. Укажи HTTPS-адрес задеплоенного index.html в .env: "
+            "WEBAPP_URL=https://<user>.github.io/<repo>/"
+        )
+    if not url.startswith("https://"):
+        raise ConfigError(
+            "WEBAPP_URL должен начинаться с https:// — Telegram открывает Mini App только по HTTPS."
+        )
+    return url
+
+
+# ── Telegram Bot API ────────────────────────────────────────────────
+def api_call(token: str, method: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 35.0) -> Any:
+    """Вызвать метод Bot API. Токен никогда не попадает в тексты ошибок."""
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            raise TelegramError(method, f"HTTP {exc.code}", exc.code) from None
+        raise TelegramError(
+            method,
+            str(body.get("description") or f"HTTP {exc.code}"),
+            int(body.get("error_code") or exc.code),
+            body.get("parameters") if isinstance(body.get("parameters"), dict) else None,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise TelegramError(method, f"сетевая ошибка: {exc.reason}") from None
+    except TimeoutError:
+        raise TelegramError(method, "таймаут запроса") from None
+
+    if not isinstance(body, dict) or not body.get("ok"):
+        description = body.get("description", "неизвестная ошибка") if isinstance(body, dict) else "некорректный ответ"
+        code = body.get("error_code") if isinstance(body, dict) else None
+        raise TelegramError(method, str(description), code)
+    return body.get("result")
+
+
+def explain_telegram_error(exc: TelegramError) -> str:
+    if exc.code == 401:
+        return "❌ 401 Unauthorized: BOT_TOKEN неверный или отозван. Перепроверь токен у @BotFather."
+    if exc.code == 404 and exc.description == "Not Found":
+        return "❌ 404 Not Found: проверь BOT_TOKEN (или адрес метода)."
+    if exc.code == 409:
+        return (
+            "❌ 409 Conflict: у бота установлен webhook или запущен второй polling. "
+            "Для polling удали webhook: getUpdates перестанет конфликтовать после "
+            "`deleteWebhook` (например, curl https://api.telegram.org/bot<TOKEN>/deleteWebhook)."
+        )
+    if exc.code == 400:
+        return f"❌ 400 Bad Request: {exc.description}"
+    if exc.code == 403:
+        return f"❌ 403 Forbidden: {exc.description}"
+    if exc.code == 429:
+        retry = (exc.parameters or {}).get("retry_after", "?")
+        return f"⏳ 429 Too Many Requests: подожди {retry} сек."
+    return f"❌ Ошибка Telegram ({exc.method}): {exc.description}"
+
+
+# ── Логика подарка ──────────────────────────────────────────────────
+def build_gift_messages(
+    chat_id: Any,
+    webapp_url: str,
+    *,
+    private_chat: bool = True,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """
+    Два сообщения в стиле переписки из видео:
+      1) «смотри что есть для тебя»
+      2) «Для тебя Лия 🌸» (курсив) + inline-кнопка «открыть» (web_app).
+    В группах Telegram не показывает web_app-кнопки, поэтому там используем обычную url-кнопку.
+    """
+    if not webapp_url.startswith("https://"):
+        raise ConfigError("WEBAPP_URL должен начинаться с https://")
+
+    if private_chat:
+        button: Dict[str, Any] = {"text": BUTTON_TEXT, "web_app": {"url": webapp_url}}
+    else:
+        button = {"text": BUTTON_TEXT, "url": webapp_url}
+
+    return [
+        ("sendMessage", {"chat_id": chat_id, "text": GIFT_LINE_1}),
+        (
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": GIFT_LINE_2_HTML,
+                "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": [[button]]},
+            },
+        ),
+    ]
+
+
+def send_gift(
+    token: str,
+    chat_id: Any,
+    webapp_url: str,
+    *,
+    private_chat: bool = True,
+    delay: float = 0.35,
+    api: Optional[Callable[..., Any]] = None,
+) -> List[Any]:
+    """Отправить оба сообщения подряд, чтобы в чате получились две отдельные плашки."""
+    call = api or api_call
+    results: List[Any] = []
+    for index, (method, payload) in enumerate(build_gift_messages(chat_id, webapp_url, private_chat=private_chat)):
+        if index and delay > 0:
+            time.sleep(delay)
+        results.append(call(token, method, payload))
+    return results
+
+
+def send_text(
+    token: str,
+    chat_id: Any,
+    text: str,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+) -> Any:
+    return (api or api_call)(token, "sendMessage", {"chat_id": chat_id, "text": text})
+
+
+# ── Обработка апдейтов ──────────────────────────────────────────────
+def _command_of(text: str) -> str:
+    first = text.strip().split()[0] if text.strip() else ""
+    if first.startswith("/"):
+        return first.split("@", 1)[0].lower()
+    return ""
+
+
+def handle_update(
+    token: str,
+    webapp_url: str,
+    update: Dict[str, Any],
+    *,
+    api: Optional[Callable[..., Any]] = None,
+    delay: float = 0.0,
+) -> None:
+    """Обработать один update из getUpdates."""
+    call = api or api_call
+
+    if "callback_query" in update:
+        cq = update["callback_query"]
+        try:
+            call(token, "answerCallbackQuery", {"callback_query_id": cq.get("id", "")})
+        except TelegramError:
+            pass
+        message = cq.get("message") or {}
+        chat = message.get("chat") or {}
+        if chat.get("id") is not None:
+            send_gift(
+                token,
+                chat["id"],
+                webapp_url,
+                private_chat=chat.get("type", "private") == "private",
+                delay=delay,
+                api=call,
+            )
+        return
+
+    message = update.get("message") or update.get("edited_message")
+    if not isinstance(message, dict):
+        return
+
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    if chat_id is None:
+        return
+    is_private = chat.get("type", "private") == "private"
+    text = (message.get("text") or message.get("caption") or "").strip()
+    command = _command_of(text)
+    lowered = text.lower()
+
+    if command in ("/start", "/open", "/gift"):
+        send_gift(token, chat_id, webapp_url, private_chat=is_private, delay=delay, api=call)
+        return
+
+    if command == "/help":
+        send_text(token, chat_id, HELP_TEXT, api=call)
+        return
+
+    if command == "/id":
+        user = message.get("from") or {}
+        send_text(
+            token,
+            chat_id,
+            f"chat_id: {chat_id}\n" + (f"user_id: {user.get('id')}\n" if user.get("id") is not None else "")
+            + f"\nОтправка с компьютера:\npython bot.py --send {chat_id}",
+            api=call,
+        )
+        return
+
+    if not is_private:
+        return
+
+    if not command or any(word in lowered for word in TRIGGER_WORDS):
+        send_gift(token, chat_id, webapp_url, private_chat=True, delay=delay, api=call)
+
+
+def poll_loop(
+    token: str,
+    webapp_url: str,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+    delay: float = 0.35,
+) -> None:
+    """Long polling getUpdates."""
+    call = api or api_call
+    print("🌸 Бот запущен. Открой чат с ботом в Telegram и нажми /start (Ctrl+C — остановить).")
+    offset = 0
+    while True:
+        try:
+            updates = call(
+                token,
+                "getUpdates",
+                {"offset": offset, "timeout": 30, "allowed_updates": ["message", "edited_message", "callback_query"]},
+                40.0,
+            )
+        except TelegramError as exc:
+            if exc.code == 409:
+                print(explain_telegram_error(exc))
+                time.sleep(5)
+                continue
+            print(explain_telegram_error(exc))
+            time.sleep(3)
+            continue
+        except KeyboardInterrupt:
+            raise
+        for update in updates or []:
+            try:
+                offset = max(offset, int(update.get("update_id", 0)) + 1)
+                handle_update(token, webapp_url, update, api=call, delay=delay)
+            except ConfigError as exc:
+                print(f"⚠️ {exc}")
+            except TelegramError as exc:
+                print(explain_telegram_error(exc))
+        if not updates:
+            continue
+
+
+# ── Настройка бота ──────────────────────────────────────────────────
+def setup_bot(
+    token: str,
+    webapp_url: str,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+    env_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """getMe → setMyCommands → setChatMenuButton (WebApp) → сохранить BOT_USERNAME в .env."""
+    call = api or api_call
+    target_env = env_path or ENV_PATH
+    me = call(token, "getMe")
+    username = str(me.get("username") or "")
+
+    call(token, "setMyCommands", {"commands": BOT_COMMANDS})
+    call(
+        token,
+        "setChatMenuButton",
+        {
+            "menu_button": {
+                "type": "web_app",
+                "text": MENU_BUTTON_TEXT,
+                "web_app": {"url": webapp_url},
+            }
+        },
+    )
+
+    if username:
+        set_env_value("BOT_USERNAME", username, path=target_env)
+
+    return {
+        "id": me.get("id"),
+        "username": username,
+        "first_name": me.get("first_name"),
+        "webapp_url": webapp_url,
+        "menu_button": MENU_BUTTON_TEXT,
+    }
+
+
+def set_menu_button(
+    token: str,
+    webapp_url: str,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    call = api or api_call
+    call(
+        token,
+        "setChatMenuButton",
+        {
+            "menu_button": {
+                "type": "web_app",
+                "text": MENU_BUTTON_TEXT,
+                "web_app": {"url": webapp_url},
+            }
+        },
+    )
+    return {"menu_button": MENU_BUTTON_TEXT, "webapp_url": webapp_url}
+
+
+# ── CLI ─────────────────────────────────────────────────────────────
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bot.py",
+        description="Telegram-бот «для тебя 🌸» + Mini App (bloom-for-tea).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Примеры:\n"
+            "  python bot.py                     запустить бота (long polling)\n"
+            "  python bot.py --setup             проверить токен, настроить меню и команды\n"
+            "  python bot.py --send 123456789    отправить сообщение с кнопкой «открыть»\n"
+            "  python bot.py --get-me            проверить BOT_TOKEN\n"
+            "  python bot.py --status            показать конфигурацию без секретов\n"
+        ),
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--get-me", action="store_true", help="проверить токен через getMe")
+    group.add_argument("--setup", action="store_true", help="getMe + команды + Menu Button + сохранить username")
+    group.add_argument("--set-menu", action="store_true", help="настроить только Menu Button (WebApp)")
+    group.add_argument("--send", metavar="CHAT_ID", help="отправить два сообщения с кнопкой «открыть» в чат CHAT_ID")
+    group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
+    parser.add_argument("--dry-run", action="store_true", help="показать payload-ы сообщений и выйти (можно вместе с --send CHAT_ID)")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    load_env(ENV_PATH)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.status:
+        token_set = bool((os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip())
+        print(f"BOT_TOKEN: {'задан' if token_set else 'НЕ задан'}")
+        print(f"WEBAPP_URL: {os.environ.get('WEBAPP_URL') or 'НЕ задан'}")
+        print(f"BOT_USERNAME: {os.environ.get('BOT_USERNAME') or 'не сохранён (появится после --setup)'}")
+        return 0
+
+    if args.dry_run:
+        url = (os.environ.get("WEBAPP_URL") or "https://example.github.io/bloom-for-tea/").strip()
+        chat_id = args.send or "CHAT_ID"
+        for method, payload in build_gift_messages(chat_id, url):
+            print(method, json.dumps(payload, ensure_ascii=False))
+        print("setChatMenuButton", json.dumps({"menu_button": {"type": "web_app", "text": MENU_BUTTON_TEXT, "web_app": {"url": url}}}, ensure_ascii=False))
+        return 0
+
+    try:
+        token = get_token()
+
+        if args.get_me:
+            me = api_call(token, "getMe")
+            print(f"✅ Токен рабочий: @{me.get('username')} (id={me.get('id')}, name={me.get('first_name', '')})")
+            return 0
+
+        if args.setup:
+            webapp_url = get_webapp_url()
+            info = setup_bot(token, webapp_url)
+            print(f"✅ Бот: @{info['username']} (id={info['id']})")
+            print(f"✅ Mini App URL: {webapp_url}")
+            print(f"✅ Menu Button: WebApp «{MENU_BUTTON_TEXT}»")
+            print("✅ Команды: /start, /help, /id")
+            print(f"👉 Открой бота: https://t.me/{info['username']}")
+            print("Дальше: запусти `python bot.py` и нажми /start (или сразу `python bot.py --send <chat_id>`).")
+            return 0
+
+        if args.set_menu:
+            webapp_url = get_webapp_url()
+            set_menu_button(token, webapp_url)
+            print(f"✅ Menu Button настроена: WebApp «{MENU_BUTTON_TEXT}» → {webapp_url}")
+            return 0
+
+        if args.send:
+            webapp_url = get_webapp_url()
+            results = send_gift(token, args.send, webapp_url)
+            ids = [r.get("message_id") for r in results if isinstance(r, dict)]
+            print(f"✅ Отправлено в чат {args.send}: message_id={ids}")
+            return 0
+
+        # default: polling
+        webapp_url = get_webapp_url()
+        me = api_call(token, "getMe")
+        print(f"✅ Токен рабочий: @{me.get('username')} (id={me.get('id')})")
+        print(f"✅ Mini App URL: {webapp_url}")
+        poll_loop(token, webapp_url)
+        return 0
+
+    except ConfigError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
+    except TelegramError as exc:
+        print(explain_telegram_error(exc), file=sys.stderr)
+        if exc.code == 401:
+            print("Проверь BOT_TOKEN в .env (токен можно перевыпустить у @BotFather).", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n👋 Остановлено.")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
