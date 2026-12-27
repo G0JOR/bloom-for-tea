@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-bloom-for-tea — Telegram-бот для Mini App «для тебя 🌸».
+bloom-for-tea — Telegram-бот для Mini App «Для тебя Лия 🌸».
+
+Сценарий:
+  /start (или любое сообщение в личке) → «Добро пожаловать, госпожа💝 что вы желаете?»
+  + inline-кнопка «Увидеть подарок» → открывает Mini App с розой.
 
 Работает только на стандартной библиотеке Python 3.8+ (без pip-зависимостей).
 Токен берётся из переменных окружения или из файла .env рядом со скриптом.
@@ -8,10 +12,11 @@ bloom-for-tea — Telegram-бот для Mini App «для тебя 🌸».
 Команды:
     python bot.py                  запустить бота (long polling)
     python bot.py --get-me         проверить BOT_TOKEN через getMe
-    python bot.py --setup          getMe + команды + Menu Button + сохранить username
+    python bot.py --setup          getMe + команда + Menu Button + сохранить username
     python bot.py --set-menu       настроить только Menu Button (WebApp)
-    python bot.py --send CHAT_ID   отправить «смотри что есть для тебя» + «для тебя 🌸»
-                                   с inline-кнопкой «открыть» (web_app)
+    python bot.py --send CHAT_ID   отправить «Добро пожаловать, госпожа💝 что вы желаете?»
+                                   с кнопкой «Увидеть подарок» (web_app)
+    python bot.py --delete-webhook снять webhook, чтобы заработал long polling
     python bot.py --status         показать текущую конфигурацию (без секретов)
     python bot.py --dry-run        показать готовые payload-ы, не обращаясь к Telegram
 """
@@ -31,27 +36,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 
-# ── Тексты сообщений (как в переписке из видео, но уже для Лии) ────
-GIFT_LINE_1 = "смотри что есть для тебя"
-GIFT_LINE_2_HTML = "<i>Для тебя Лия 🌸</i>"
-GIFT_LINE_2_PLAIN = "Для тебя Лия 🌸"
-BUTTON_TEXT = "открыть"
-MENU_BUTTON_TEXT = "Для тебя Лия 🌸"
-
-HELP_TEXT = (
-    "Для тебя Лия 🌸\n\n"
-    "/start — показать «Для тебя Лия 🌸» с кнопкой «открыть»\n"
-    "/id — узнать chat_id (нужен для команды python bot.py --send)\n"
-    "/help — эта подсказка"
-)
+# ── Тексты сообщений ────────────────────────────────────────────────
+OFFER_TEXT_PLAIN = "Добро пожаловать, госпожа💝 что вы желаете?"
+OFFER_TEXT_HTML = f"<b>{OFFER_TEXT_PLAIN}</b>"
+OFFER_BUTTON_TEXT = "Увидеть подарок"
+MENU_BUTTON_TEXT = "Увидеть подарок"
 
 BOT_COMMANDS: List[Dict[str, str]] = [
-    {"command": "start", "description": "Для тебя Лия 🌸"},
-    {"command": "help", "description": "как открыть 🌸"},
-    {"command": "id", "description": "показать chat_id"},
+    {"command": "start", "description": "Увидеть подарок"},
 ]
-
-TRIGGER_WORDS = ("для тебя", "🌸", "открыть", "открывай", "покажи")
 
 
 class ConfigError(RuntimeError):
@@ -193,57 +186,48 @@ def explain_telegram_error(exc: TelegramError) -> str:
 
 
 # ── Логика подарка ──────────────────────────────────────────────────
-def build_gift_messages(
+def build_offer_message(
     chat_id: Any,
     webapp_url: str,
     *,
     private_chat: bool = True,
-) -> List[Tuple[str, Dict[str, Any]]]:
+) -> Tuple[str, Dict[str, Any]]:
     """
-    Два сообщения в стиле переписки из видео:
-      1) «смотри что есть для тебя»
-      2) «Для тебя Лия 🌸» (курсив) + inline-кнопка «открыть» (web_app).
+    Приглашение для Лии:
+      «Добро пожаловать, госпожа💝 что вы желаете?» (жирный HTML)
+      + inline-кнопка «Увидеть подарок» с web_app: {url: WEBAPP_URL}.
     В группах Telegram не показывает web_app-кнопки, поэтому там используем обычную url-кнопку.
     """
     if not webapp_url.startswith("https://"):
         raise ConfigError("WEBAPP_URL должен начинаться с https://")
 
     if private_chat:
-        button: Dict[str, Any] = {"text": BUTTON_TEXT, "web_app": {"url": webapp_url}}
+        button: Dict[str, Any] = {"text": OFFER_BUTTON_TEXT, "web_app": {"url": webapp_url}}
     else:
-        button = {"text": BUTTON_TEXT, "url": webapp_url}
+        button = {"text": OFFER_BUTTON_TEXT, "url": webapp_url}
 
-    return [
-        ("sendMessage", {"chat_id": chat_id, "text": GIFT_LINE_1}),
-        (
-            "sendMessage",
-            {
-                "chat_id": chat_id,
-                "text": GIFT_LINE_2_HTML,
-                "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": [[button]]},
-            },
-        ),
-    ]
+    return (
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": OFFER_TEXT_HTML,
+            "parse_mode": "HTML",
+            "reply_markup": {"inline_keyboard": [[button]]},
+        },
+    )
 
 
-def send_gift(
+def send_offer(
     token: str,
     chat_id: Any,
     webapp_url: str,
     *,
     private_chat: bool = True,
-    delay: float = 0.35,
     api: Optional[Callable[..., Any]] = None,
-) -> List[Any]:
-    """Отправить оба сообщения подряд, чтобы в чате получились две отдельные плашки."""
-    call = api or api_call
-    results: List[Any] = []
-    for index, (method, payload) in enumerate(build_gift_messages(chat_id, webapp_url, private_chat=private_chat)):
-        if index and delay > 0:
-            time.sleep(delay)
-        results.append(call(token, method, payload))
-    return results
+) -> Any:
+    """Отправить приглашение с кнопкой «Увидеть подарок» (открывает Mini App)."""
+    method, payload = build_offer_message(chat_id, webapp_url, private_chat=private_chat)
+    return (api or api_call)(token, method, payload)
 
 
 def send_text(
@@ -270,7 +254,6 @@ def handle_update(
     update: Dict[str, Any],
     *,
     api: Optional[Callable[..., Any]] = None,
-    delay: float = 0.0,
 ) -> None:
     """Обработать один update из getUpdates."""
     call = api or api_call
@@ -284,12 +267,11 @@ def handle_update(
         message = cq.get("message") or {}
         chat = message.get("chat") or {}
         if chat.get("id") is not None:
-            send_gift(
+            send_offer(
                 token,
                 chat["id"],
                 webapp_url,
                 private_chat=chat.get("type", "private") == "private",
-                delay=delay,
                 api=call,
             )
         return
@@ -305,15 +287,6 @@ def handle_update(
     is_private = chat.get("type", "private") == "private"
     text = (message.get("text") or message.get("caption") or "").strip()
     command = _command_of(text)
-    lowered = text.lower()
-
-    if command in ("/start", "/open", "/gift"):
-        send_gift(token, chat_id, webapp_url, private_chat=is_private, delay=delay, api=call)
-        return
-
-    if command == "/help":
-        send_text(token, chat_id, HELP_TEXT, api=call)
-        return
 
     if command == "/id":
         user = message.get("from") or {}
@@ -326,11 +299,15 @@ def handle_update(
         )
         return
 
+    if command in ("/start", "/open", "/gift", "/help"):
+        send_offer(token, chat_id, webapp_url, private_chat=is_private, api=call)
+        return
+
     if not is_private:
         return
 
-    if not command or any(word in lowered for word in TRIGGER_WORDS):
-        send_gift(token, chat_id, webapp_url, private_chat=True, delay=delay, api=call)
+    # В личке любое сообщение (текст, стикер, фото) снова показывает приглашение с кнопкой.
+    send_offer(token, chat_id, webapp_url, private_chat=True, api=call)
 
 
 def poll_loop(
@@ -338,11 +315,10 @@ def poll_loop(
     webapp_url: str,
     *,
     api: Optional[Callable[..., Any]] = None,
-    delay: float = 0.35,
 ) -> None:
     """Long polling getUpdates."""
     call = api or api_call
-    print("🌸 Бот запущен. Открой чат с ботом в Telegram и нажми /start (Ctrl+C — остановить).")
+    print("✨ Бот запущен. Открой чат с ботом в Telegram и нажми /start (Ctrl+C — остановить).")
     offset = 0
     while True:
         try:
@@ -365,7 +341,7 @@ def poll_loop(
         for update in updates or []:
             try:
                 offset = max(offset, int(update.get("update_id", 0)) + 1)
-                handle_update(token, webapp_url, update, api=call, delay=delay)
+                handle_update(token, webapp_url, update, api=call)
             except ConfigError as exc:
                 print(f"⚠️ {exc}")
             except TelegramError as exc:
@@ -450,13 +426,13 @@ def set_menu_button(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bot.py",
-        description="Telegram-бот «для тебя 🌸» + Mini App (bloom-for-tea).",
+        description="Telegram-бот «Для тебя Лия 🌸»: «Добро пожаловать, госпожа💝 что вы желаете?» + кнопка «Увидеть подарок» (Mini App).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
             "  python bot.py                     запустить бота (long polling)\n"
-            "  python bot.py --setup             проверить токен, настроить меню и команды\n"
-            "  python bot.py --send 123456789    отправить сообщение с кнопкой «открыть»\n"
+            "  python bot.py --setup             проверить токен, настроить меню и команду /start\n"
+            "  python bot.py --send 123456789    отправить приглашение с кнопкой «Увидеть подарок»\n"
             "  python bot.py --get-me            проверить BOT_TOKEN\n"
             "  python bot.py --status            показать конфигурацию без секретов\n"
         ),
@@ -466,7 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--setup", action="store_true", help="getMe + команды + Menu Button + сохранить username")
     group.add_argument("--set-menu", action="store_true", help="настроить только Menu Button (WebApp)")
     group.add_argument("--delete-webhook", action="store_true", help="снять webhook, чтобы заработал long polling")
-    group.add_argument("--send", metavar="CHAT_ID", help="отправить два сообщения с кнопкой «открыть» в чат CHAT_ID")
+    group.add_argument("--send", metavar="CHAT_ID", help="отправить приглашение с кнопкой «Увидеть подарок» в чат CHAT_ID")
     group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
     parser.add_argument("--dry-run", action="store_true", help="показать payload-ы сообщений и выйти (можно вместе с --send CHAT_ID)")
     return parser
@@ -492,8 +468,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         url = (os.environ.get("WEBAPP_URL") or "https://example.github.io/bloom-for-tea/").strip()
         chat_id = args.send or "CHAT_ID"
-        for method, payload in build_gift_messages(chat_id, url):
-            print(method, json.dumps(payload, ensure_ascii=False))
+        method, payload = build_offer_message(chat_id, url)
+        print(method, json.dumps(payload, ensure_ascii=False))
         print("setChatMenuButton", json.dumps({"menu_button": {"type": "web_app", "text": MENU_BUTTON_TEXT, "web_app": {"url": url}}}, ensure_ascii=False))
         return 0
 
@@ -519,7 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"✅ Бот: @{info['username']} (id={info['id']})")
             print(f"✅ Mini App URL: {webapp_url}")
             print(f"✅ Menu Button: WebApp «{MENU_BUTTON_TEXT}»")
-            print("✅ Команды: /start, /help, /id")
+            print("✅ Команды: /start")
             if info.get("webhook_active"):
                 print("⚠️ У бота активен webhook (например, Livegram) — он мешает polling. Сними: python bot.py --delete-webhook")
             print(f"👉 Открой бота: https://t.me/{info['username']}")
@@ -539,9 +515,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 chat_id: Any = int(raw_chat)
             except ValueError:
                 chat_id = raw_chat  # например, @username канала/пользователя
-            results = send_gift(token, chat_id, webapp_url)
-            ids = [r.get("message_id") for r in results if isinstance(r, dict)]
-            print(f"✅ Отправлено в чат {chat_id}: message_id={ids}")
+            result = send_offer(token, chat_id, webapp_url)
+            mid = result.get("message_id") if isinstance(result, dict) else None
+            print(f"✅ Отправлено в чат {chat_id}: message_id={mid}")
             return 0
 
         # default: polling

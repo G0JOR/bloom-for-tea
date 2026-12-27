@@ -19,6 +19,9 @@ import bot  # noqa: E402
 
 URL = "https://g0jor.github.io/bloom-for-tea/"
 TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+GREETING = "Добро пожаловать, госпожа💝 что вы желаете?"
+GREETING_HTML = f"<b>{GREETING}</b>"
+BUTTON = "Увидеть подарок"
 
 
 def make_message(text: str, chat_id: int = 777, chat_type: str = "private", user_id: int = 42) -> dict:
@@ -79,65 +82,74 @@ class BotTestCase(unittest.TestCase):
                 os.environ[key] = value
         self._tmp.cleanup()
 
-    # ── сообщения подарка ──────────────────────────────────────────
-    def test_build_gift_messages_private(self):
-        messages = bot.build_gift_messages(123, URL)
-        self.assertEqual([m[0] for m in messages], ["sendMessage", "sendMessage"])
+    # ── сообщение-приглашение ──────────────────────────────────────
+    def test_constants_match_requested_copy(self):
+        self.assertEqual(bot.OFFER_TEXT_PLAIN, GREETING)
+        self.assertEqual(bot.OFFER_TEXT_HTML, GREETING_HTML)
+        self.assertEqual(bot.OFFER_BUTTON_TEXT, BUTTON)
+        self.assertEqual(bot.MENU_BUTTON_TEXT, BUTTON)
 
-        first = messages[0][1]
-        self.assertEqual(first["chat_id"], 123)
-        self.assertEqual(first["text"], "смотри что есть для тебя")
-
-        second = messages[1][1]
-        self.assertEqual(second["chat_id"], 123)
-        self.assertEqual(second["parse_mode"], "HTML")
-        self.assertIn("Для тебя Лия 🌸", second["text"])
-        self.assertTrue(second["text"].startswith("<i>") and second["text"].endswith("</i>"))
-        keyboard = second["reply_markup"]["inline_keyboard"]
+    def test_build_offer_message_private(self):
+        method, payload = bot.build_offer_message(123, URL)
+        self.assertEqual(method, "sendMessage")
+        self.assertEqual(payload["chat_id"], 123)
+        self.assertEqual(payload["text"], GREETING_HTML)
+        self.assertIn(GREETING, payload["text"])
+        self.assertEqual(payload["parse_mode"], "HTML")
+        keyboard = payload["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(keyboard), 1)
         self.assertEqual(len(keyboard[0]), 1)
-        self.assertEqual(keyboard[0][0], {"text": "открыть", "web_app": {"url": URL}})
+        self.assertEqual(keyboard[0][0], {"text": BUTTON, "web_app": {"url": URL}})
 
-    def test_build_gift_messages_group_uses_url_button(self):
-        messages = bot.build_gift_messages(-100123, URL, private_chat=False)
-        button = messages[1][1]["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button, {"text": "открыть", "url": URL})
+    def test_build_offer_message_group_uses_url_button(self):
+        _, payload = bot.build_offer_message(-100123, URL, private_chat=False)
+        button = payload["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button, {"text": BUTTON, "url": URL})
         self.assertNotIn("web_app", button)
 
-    def test_build_gift_messages_requires_https(self):
+    def test_build_offer_message_requires_https(self):
         with self.assertRaises(bot.ConfigError):
-            bot.build_gift_messages(1, "http://insecure.example/")
+            bot.build_offer_message(1, "http://insecure.example/")
         with self.assertRaises(bot.ConfigError):
-            bot.build_gift_messages(1, "")
+            bot.build_offer_message(1, "")
 
-    def test_send_gift_calls_two_messages_in_order(self):
+    def test_send_offer_calls_single_message(self):
         api = FakeApi()
-        results = bot.send_gift(TOKEN, 555, URL, delay=0, api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-        self.assertEqual(api.payloads("sendMessage")[0]["text"], "смотри что есть для тебя")
-        self.assertEqual(
-            api.payloads("sendMessage")[1]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"],
-            URL,
-        )
-        self.assertEqual([r["message_id"] for r in results], [101, 102])
+        result = bot.send_offer(TOKEN, 555, URL, api=api)
+        self.assertEqual(api.methods(), ["sendMessage"])
+        payload = api.payloads("sendMessage")[0]
+        self.assertEqual(payload["chat_id"], 555)
+        self.assertEqual(payload["text"], GREETING_HTML)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["text"], BUTTON)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], URL)
+        self.assertEqual(result["message_id"], 101)
 
     # ── команды и апдейты ──────────────────────────────────────────
-    def test_start_command_sends_gift(self):
+    def test_start_command_sends_offer(self):
         api = FakeApi()
         bot.handle_update(TOKEN, URL, make_message("/start"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-        self.assertEqual(api.payloads("sendMessage")[1]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], URL)
+        self.assertEqual(api.methods(), ["sendMessage"])
+        payload = api.payloads("sendMessage")[0]
+        self.assertEqual(payload["text"], GREETING_HTML)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"], URL)
 
     def test_start_with_deeplink_and_bot_username(self):
         api = FakeApi()
-        bot.handle_update(TOKEN, URL, make_message("/start@my_bloom_bot ref123"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
+        bot.handle_update(TOKEN, URL, make_message("/start@for_my_girl_ai ref123"), api=api)
+        self.assertEqual(api.methods(), ["sendMessage"])
 
-    def test_open_and_gift_aliases_work(self):
-        for cmd in ("/open", "/gift"):
+    def test_open_gift_help_aliases_work(self):
+        for cmd in ("/open", "/gift", "/help"):
             api = FakeApi()
             bot.handle_update(TOKEN, URL, make_message(cmd), api=api)
-            self.assertEqual(api.methods(), ["sendMessage", "sendMessage"], cmd)
+            self.assertEqual(api.methods(), ["sendMessage"], cmd)
+            self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+
+    def test_plain_text_private_sends_offer(self):
+        api = FakeApi()
+        bot.handle_update(TOKEN, URL, make_message("Что это?"), api=api)
+        self.assertEqual(api.methods(), ["sendMessage"])
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
 
     def test_id_command_replies_chat_id(self):
         api = FakeApi()
@@ -148,28 +160,17 @@ class BotTestCase(unittest.TestCase):
         self.assertIn("user_id: 42", text)
         self.assertIn("python bot.py --send 987654321", text)
 
-    def test_help_command(self):
-        api = FakeApi()
-        bot.handle_update(TOKEN, URL, make_message("/help"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage"])
-        self.assertIn("Для тебя Лия", api.payloads("sendMessage")[0]["text"])
-
-    def test_plain_text_private_triggers_gift(self):
-        api = FakeApi()
-        bot.handle_update(TOKEN, URL, make_message("Что это?"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-
     def test_group_plain_text_ignored_but_start_works(self):
         api = FakeApi()
         bot.handle_update(TOKEN, URL, make_message("привет", chat_id=-1001, chat_type="supergroup"), api=api)
         self.assertEqual(api.calls, [])
 
         bot.handle_update(TOKEN, URL, make_message("/start", chat_id=-1001, chat_type="supergroup"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-        button = api.payloads("sendMessage")[1]["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button, {"text": "открыть", "url": URL})
+        self.assertEqual(api.methods(), ["sendMessage"])
+        button = api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button, {"text": BUTTON, "url": URL})
 
-    def test_callback_query_answered_and_gift_sent(self):
+    def test_callback_query_answered_and_offer_sent(self):
         api = FakeApi()
         update = {
             "update_id": 5,
@@ -180,49 +181,61 @@ class BotTestCase(unittest.TestCase):
             },
         }
         bot.handle_update(TOKEN, URL, update, api=api)
-        self.assertEqual(api.methods(), ["answerCallbackQuery", "sendMessage", "sendMessage"])
+        self.assertEqual(api.methods(), ["answerCallbackQuery", "sendMessage"])
         self.assertEqual(api.payloads("answerCallbackQuery")[0]["callback_query_id"], "cq_1")
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
 
-    def test_sticker_or_photo_without_text_private_still_gifts(self):
+    def test_sticker_or_photo_private_still_sends_offer(self):
         api = FakeApi()
         update = {
             "update_id": 6,
             "message": {"message_id": 1, "chat": {"id": 777, "type": "private"}, "photo": [{"file_id": "x"}]},
         }
         bot.handle_update(TOKEN, URL, update, api=api)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
+        self.assertEqual(api.methods(), ["sendMessage"])
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
 
     # ── настройка бота ─────────────────────────────────────────────
     def test_setup_bot_configures_menu_and_commands(self):
-        api = FakeApi({"getMe": {"id": 999, "username": "bloom_test_bot", "first_name": "Bloom"}})
+        api = FakeApi({"getMe": {"id": 999, "username": "for_my_girl_ai", "first_name": "ForMyGirl"}})
         env_file = self.tmp_path / ".env"
         env_file.write_text("# comment\nBOT_TOKEN=\nWEBAPP_URL=\nBOT_USERNAME=\n", encoding="utf-8")
 
         info = bot.setup_bot(TOKEN, URL, api=api, env_path=env_file)
 
-        self.assertEqual(info["username"], "bloom_test_bot")
+        self.assertEqual(info["username"], "for_my_girl_ai")
         self.assertEqual(info["webapp_url"], URL)
         self.assertFalse(info["webhook_active"])
         self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
 
         commands = api.payloads("setMyCommands")[0]["commands"]
-        self.assertEqual([c["command"] for c in commands], ["start", "help", "id"])
+        self.assertEqual(commands, [{"command": "start", "description": BUTTON}])
 
         menu = api.payloads("setChatMenuButton")[0]["menu_button"]
         self.assertEqual(menu["type"], "web_app")
-        self.assertEqual(menu["text"], "Для тебя Лия 🌸")
+        self.assertEqual(menu["text"], BUTTON)
         self.assertEqual(menu["web_app"]["url"], URL)
 
         saved = env_file.read_text(encoding="utf-8")
-        self.assertIn("BOT_USERNAME=bloom_test_bot", saved)
+        self.assertIn("BOT_USERNAME=for_my_girl_ai", saved)
         self.assertIn("# comment", saved)
         self.assertNotIn(TOKEN, saved)
+
+    def test_setup_reports_active_webhook(self):
+        api = FakeApi({
+            "getMe": {"id": 999, "username": "for_my_girl_ai"},
+            "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
+        })
+        info = bot.setup_bot(TOKEN, URL, api=api, env_path=self.tmp_path / ".env")
+        self.assertTrue(info["webhook_active"])
 
     def test_set_menu_button_only(self):
         api = FakeApi()
         bot.set_menu_button(TOKEN, URL, api=api)
         self.assertEqual(api.methods(), ["setChatMenuButton"])
-        self.assertEqual(api.payloads("setChatMenuButton")[0]["menu_button"]["web_app"]["url"], URL)
+        menu = api.payloads("setChatMenuButton")[0]["menu_button"]
+        self.assertEqual(menu["text"], BUTTON)
+        self.assertEqual(menu["web_app"]["url"], URL)
 
     def test_delete_webhook_when_active(self):
         api = FakeApi({"getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret", "pending_update_count": 0}, "deleteWebhook": True})
@@ -236,19 +249,6 @@ class BotTestCase(unittest.TestCase):
         res = bot.delete_webhook(TOKEN, api=api)
         self.assertFalse(res["had_webhook"])
         self.assertEqual(api.methods(), ["getWebhookInfo", "deleteWebhook"])
-
-    def test_setup_reports_active_webhook(self):
-        api = FakeApi({
-            "getMe": {"id": 999, "username": "bloom_test_bot"},
-            "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
-        })
-        info = bot.setup_bot(TOKEN, URL, api=api, env_path=self.tmp_path / ".env")
-        self.assertTrue(info["webhook_active"])
-
-    def test_explain_error_409_mentions_delete_webhook(self):
-        err = bot.TelegramError("getUpdates", "Conflict: can't use getUpdates method while webhook is active", 409)
-        msg = bot.explain_telegram_error(err)
-        self.assertIn("python bot.py --delete-webhook", msg)
 
     # ── .env / конфиг ──────────────────────────────────────────────
     def test_env_loader_and_priority(self):
@@ -285,6 +285,11 @@ class BotTestCase(unittest.TestCase):
         err = bot.TelegramError("getMe", "Unauthorized", 401)
         self.assertIn("BOT_TOKEN неверный", bot.explain_telegram_error(err))
 
+    def test_explain_error_409_mentions_delete_webhook(self):
+        err = bot.TelegramError("getUpdates", "Conflict: can't use getUpdates method while webhook is active", 409)
+        msg = bot.explain_telegram_error(err)
+        self.assertIn("python bot.py --delete-webhook", msg)
+
     # ── CLI ────────────────────────────────────────────────────────
     def test_main_status_hides_token(self):
         os.environ["BOT_TOKEN"] = TOKEN
@@ -306,8 +311,8 @@ class BotTestCase(unittest.TestCase):
             code = bot.main(["--dry-run", "--send", "12345"])
         self.assertEqual(code, 0)
         text = out.getvalue()
-        self.assertIn('"text": "смотри что есть для тебя"', text)
-        self.assertIn("Для тебя Лия 🌸", text)
+        self.assertIn(GREETING, text)
+        self.assertIn(BUTTON, text)
         self.assertIn('"web_app": {"url": "' + URL + '"}', text)
         self.assertIn("setChatMenuButton", text)
 
@@ -317,13 +322,15 @@ class BotTestCase(unittest.TestCase):
         api = FakeApi()
         out = io.StringIO()
         with mock.patch.object(bot, "api_call", side_effect=api):
-            with mock.patch.object(bot.time, "sleep", return_value=None):
-                with redirect_stdout(out):
-                    code = bot.main(["--send", "12345"])
+            with redirect_stdout(out):
+                code = bot.main(["--send", "12345"])
         self.assertEqual(code, 0)
-        self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-        self.assertEqual(api.payloads("sendMessage")[0]["chat_id"], 12345)
-        self.assertIn("message_id=[101, 102]", out.getvalue())
+        self.assertEqual(api.methods(), ["sendMessage"])
+        payload = api.payloads("sendMessage")[0]
+        self.assertEqual(payload["chat_id"], 12345)
+        self.assertEqual(payload["text"], GREETING_HTML)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0], {"text": BUTTON, "web_app": {"url": URL}})
+        self.assertIn("message_id=101", out.getvalue())
 
     def test_main_setup_success_writes_username(self):
         os.environ["BOT_TOKEN"] = TOKEN
@@ -331,22 +338,22 @@ class BotTestCase(unittest.TestCase):
         env_file = self.tmp_path / ".env"
         env_file.write_text("BOT_TOKEN=\nWEBAPP_URL=\nBOT_USERNAME=\n", encoding="utf-8")
         bot.ENV_PATH = env_file
-        api = FakeApi({"getMe": {"id": 999, "username": "bloom_test_bot", "first_name": "Bloom"}})
+        api = FakeApi({"getMe": {"id": 999, "username": "for_my_girl_ai", "first_name": "ForMyGirl"}})
         out = io.StringIO()
         with mock.patch.object(bot, "api_call", side_effect=api):
             with redirect_stdout(out):
                 code = bot.main(["--setup"])
         self.assertEqual(code, 0)
         self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
-        self.assertIn("BOT_USERNAME=bloom_test_bot", env_file.read_text(encoding="utf-8"))
-        self.assertIn("https://t.me/bloom_test_bot", out.getvalue())
+        self.assertIn("BOT_USERNAME=for_my_girl_ai", env_file.read_text(encoding="utf-8"))
+        self.assertIn("https://t.me/for_my_girl_ai", out.getvalue())
 
     def test_main_setup_warns_about_active_webhook(self):
         os.environ["BOT_TOKEN"] = TOKEN
         os.environ["WEBAPP_URL"] = URL
         bot.ENV_PATH = self.tmp_path / ".env"
         api = FakeApi({
-            "getMe": {"id": 999, "username": "bloom_test_bot"},
+            "getMe": {"id": 999, "username": "for_my_girl_ai"},
             "getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret"},
         })
         out = io.StringIO()
