@@ -668,7 +668,8 @@
     const rect = appEl.getBoundingClientRect();
     W = Math.max(1, Math.round(rect.width));
     H = Math.max(1, Math.round(rect.height));
-    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    // 2x is the sweet spot: crisp glyphs on Retina iPhones while keeping the 60fps text raster cheap.
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
 
     for (const c of [roseCanvas]) {
       c.width = Math.round(W * DPR);
