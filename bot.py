@@ -507,9 +507,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.send:
             webapp_url = get_webapp_url()
-            results = send_gift(token, args.send, webapp_url)
+            raw_chat = args.send.strip()
+            try:
+                chat_id: Any = int(raw_chat)
+            except ValueError:
+                chat_id = raw_chat  # например, @username канала/пользователя
+            results = send_gift(token, chat_id, webapp_url)
             ids = [r.get("message_id") for r in results if isinstance(r, dict)]
-            print(f"✅ Отправлено в чат {args.send}: message_id={ids}")
+            print(f"✅ Отправлено в чат {chat_id}: message_id={ids}")
             return 0
 
         # default: polling

@@ -293,7 +293,7 @@ class BotTestCase(unittest.TestCase):
                     code = bot.main(["--send", "12345"])
         self.assertEqual(code, 0)
         self.assertEqual(api.methods(), ["sendMessage", "sendMessage"])
-        self.assertEqual(api.payloads("sendMessage")[0]["chat_id"], "12345")
+        self.assertEqual(api.payloads("sendMessage")[0]["chat_id"], 12345)
         self.assertIn("message_id=[101, 102]", out.getvalue())
 
     def test_main_setup_success_writes_username(self):
