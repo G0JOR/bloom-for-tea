@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -24,16 +26,46 @@ GREETING = "Добро пожаловать, госпожа💝 что вы же
 GREETING_HTML = f"<b>{GREETING}</b>"
 BUTTON = "Увидеть подарок"
 SECRET_BUTTON = "Секрет"
+ADMIN_USERNAME = "G0jor"
+SECOND_ADMIN = "avagiiiiaaan"
+WL_BUTTON = "Добавить в белый список"
+WL_PROMPT = "Напишите @Username человека, которого хотите добавить в белый список бота"
+DENIED_TEXT = "Этот бот создан не для тебя 🔒"
+GBOT_DENIED = "⛔ Добавлять людей в белый список могут только владельцы бота."
 
 
-def make_message(text: str, chat_id: int = 777, chat_type: str = "private", user_id: int = 42) -> dict:
+def make_message(
+    text: str,
+    chat_id: int = 777,
+    chat_type: str = "private",
+    user_id: int = 42,
+    username: str | None = ADMIN_USERNAME,
+) -> dict:
+    user: dict = {"id": user_id, "is_bot": False, "first_name": "Lia"}
+    if username is not None:
+        user["username"] = username
     return {
         "update_id": 1,
         "message": {
             "message_id": 10,
             "text": text,
             "chat": {"id": chat_id, "type": chat_type},
-            "from": {"id": user_id, "is_bot": False, "first_name": "Lia"},
+            "from": user,
+        },
+    }
+
+
+def make_callback(data: str, chat_id: int = 777, user_id: int = 42, username: str | None = ADMIN_USERNAME, chat_type: str = "private") -> dict:
+    user: dict = {"id": user_id, "is_bot": False, "first_name": "Lia"}
+    if username is not None:
+        user["username"] = username
+    return {
+        "update_id": 5,
+        "callback_query": {
+            "id": "cq_1",
+            "data": data,
+            "from": user,
+            "message": {"message_id": 10, "chat": {"id": chat_id, "type": chat_type}},
         },
     }
 
@@ -64,7 +96,11 @@ class FakeApi:
 
 
 class BotTestCase(unittest.TestCase):
-    ENV_KEYS = ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "WEBAPP_URL", "BOT_USERNAME")
+    ENV_KEYS = (
+        "BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "WEBAPP_URL", "BOT_USERNAME",
+        "ALLOWED_USER_IDS", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REPOSITORY",
+        "WHITELIST_SYNC_GITHUB", "WHITELIST_BRANCH",
+    )
 
     def setUp(self):
         self._saved_env = {k: os.environ.get(k) for k in self.ENV_KEYS}
@@ -74,15 +110,27 @@ class BotTestCase(unittest.TestCase):
         self.tmp_path = Path(self._tmp.name)
         self._orig_env_path = bot.ENV_PATH
         bot.ENV_PATH = self.tmp_path / "missing.env"
+        self._orig_wl_path = bot.WHITELIST_PATH
+        bot.WHITELIST_PATH = self.tmp_path / "whitelist.json"
+        bot._whitelist_store_cache = None
+        bot._pending_add.clear()
+        self.store = bot.WhitelistStore(self.tmp_path / "whitelist.json")
+        self.pending: dict = {}
 
     def tearDown(self):
         bot.ENV_PATH = self._orig_env_path
+        bot.WHITELIST_PATH = self._orig_wl_path
+        bot._whitelist_store_cache = None
+        bot._pending_add.clear()
         for key, value in self._saved_env.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
         self._tmp.cleanup()
+
+    def handle(self, api, update):
+        bot.handle_update(TOKEN, URL, update, api=api, whitelist=self.store, pending=self.pending)
 
     # ── сообщение-приглашение ──────────────────────────────────────
     def test_constants_match_requested_copy(self):
@@ -144,13 +192,15 @@ class BotTestCase(unittest.TestCase):
     # ── команды и апдейты ──────────────────────────────────────────
     def test_start_command_sends_offer(self):
         api = FakeApi()
-        bot.handle_update(TOKEN, URL, make_message("/start"), api=api)
+        bot.handle_update(TOKEN, URL, make_message("/start"), api=api, whitelist=self.store, pending=self.pending)
         self.assertEqual(api.methods(), ["sendMessage"])
         payload = api.payloads("sendMessage")[0]
         self.assertEqual(payload["text"], GREETING_HTML)
-        row = payload["reply_markup"]["inline_keyboard"][0]
-        self.assertEqual(row[0]["web_app"]["url"], URL)
-        self.assertEqual(row[1]["web_app"]["url"], SECRET_URL)
+        rows = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(rows[0][0]["web_app"]["url"], URL)
+        self.assertEqual(rows[0][1]["web_app"]["url"], SECRET_URL)
+        # Владелец дополнительно получает кнопку добавления в белый список.
+        self.assertEqual(rows[1], [{"text": WL_BUTTON, "callback_data": "wl:add"}])
 
     def test_start_with_deeplink_and_bot_username(self):
         api = FakeApi()
@@ -179,43 +229,383 @@ class BotTestCase(unittest.TestCase):
         self.assertIn("user_id: 42", text)
         self.assertIn("python bot.py --send 987654321", text)
 
-    def test_group_plain_text_ignored_but_start_works(self):
-        api = FakeApi()
-        bot.handle_update(TOKEN, URL, make_message("привет", chat_id=-1001, chat_type="supergroup"), api=api)
-        self.assertEqual(api.calls, [])
+    def test_groups_are_ignored_for_everyone(self):
+        # В группах бот не отвечает никому (посторонние не получат кнопки/ссылки даже если /start нажал владелец).
+        for username in ("stranger", ADMIN_USERNAME, None):
+            api = FakeApi()
+            self.handle(api, make_message("привет", chat_id=-1001, chat_type="supergroup", username=username))
+            self.assertEqual(api.calls, [], f"plain text in group ignored for {username}")
+            self.handle(api, make_message("/start", chat_id=-1001, chat_type="supergroup", username=username))
+            self.assertEqual(api.calls, [], f"/start in group ignored for {username}")
+            self.handle(api, make_callback("wl:add", chat_id=-1001, username=username, chat_type="supergroup"))
+            self.assertEqual(api.methods(), ["answerCallbackQuery"], f"callback in group only answered for {username}")
 
-        bot.handle_update(TOKEN, URL, make_message("/start", chat_id=-1001, chat_type="supergroup"), api=api)
-        self.assertEqual(api.methods(), ["sendMessage"])
-        row = api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"][0]
-        self.assertEqual(row, [
-            {"text": BUTTON, "url": URL},
-            {"text": SECRET_BUTTON, "url": SECRET_URL},
-        ])
-
-    def test_callback_query_answered_and_offer_sent(self):
+    def test_callback_query_answered_and_offer_sent_to_admin(self):
         api = FakeApi()
-        update = {
-            "update_id": 5,
-            "callback_query": {
-                "id": "cq_1",
-                "from": {"id": 42},
-                "message": {"message_id": 10, "chat": {"id": 777, "type": "private"}},
-            },
-        }
-        bot.handle_update(TOKEN, URL, update, api=api)
+        self.handle(api, make_callback("menu"))
         self.assertEqual(api.methods(), ["answerCallbackQuery", "sendMessage"])
         self.assertEqual(api.payloads("answerCallbackQuery")[0]["callback_query_id"], "cq_1")
-        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+        payload = api.payloads("sendMessage")[0]
+        self.assertEqual(payload["text"], GREETING_HTML)
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][1][0]["callback_data"], "wl:add")
 
     def test_sticker_or_photo_private_still_sends_offer(self):
         api = FakeApi()
         update = {
             "update_id": 6,
-            "message": {"message_id": 1, "chat": {"id": 777, "type": "private"}, "photo": [{"file_id": "x"}]},
+            "message": {
+                "message_id": 1,
+                "chat": {"id": 777, "type": "private"},
+                "from": {"id": 42, "username": ADMIN_USERNAME},
+                "photo": [{"file_id": "x"}],
+            },
         }
-        bot.handle_update(TOKEN, URL, update, api=api)
+        self.handle(api, update)
         self.assertEqual(api.methods(), ["sendMessage"])
         self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+
+    # ── доступ, владельцы, гости и белый список ─────────────────────
+    def test_username_normalization_and_case_insensitive_admins(self):
+        self.assertEqual(bot.normalize_username("  @@G0Jor "), "g0jor")
+        self.assertEqual(bot.normalize_username("@Avagiiiiaaan"), "avagiiiiaaan")
+        self.assertTrue(bot.is_admin_username("G0JOR"))
+        self.assertTrue(bot.is_admin_username("@avagiiiiaaan"))
+        self.assertFalse(bot.is_admin_username("g0jor_extra"))
+        self.assertEqual(bot.user_access({"id": 1, "username": "G0JOR"}), "admin")
+        self.assertEqual(bot.user_access({"id": 2, "username": "AVAGIIIIAAAN"}), "admin")
+        self.assertEqual(bot.user_access({"id": 3, "username": "stranger"}, self.store), "denied")
+        self.assertEqual(bot.user_access({"id": 4}, self.store), "denied")
+        self.assertEqual(bot.user_access(None, self.store), "denied")
+
+    def test_build_offer_message_admin_has_whitelist_button(self):
+        _, payload = bot.build_offer_message(123, URL, admin=True)
+        rows = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], [
+            {"text": BUTTON, "web_app": {"url": URL}},
+            {"text": SECRET_BUTTON, "web_app": {"url": SECRET_URL}},
+        ])
+        self.assertEqual(rows[1], [{"text": WL_BUTTON, "callback_data": "wl:add"}])
+        # у гостя (admin=False) кнопки белого списка нет
+        _, guest_payload = bot.build_offer_message(123, URL)
+        self.assertEqual(len(guest_payload["reply_markup"]["inline_keyboard"]), 1)
+
+    def test_admin_button_starts_add_flow_and_adds_guest(self):
+        api = FakeApi()
+        self.handle(api, make_callback("wl:add"))
+        self.assertEqual(api.methods(), ["answerCallbackQuery", "sendMessage"])
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], WL_PROMPT)
+        self.assertIn(42, self.pending)
+
+        # следующее сообщение владельца — @Username → добавляем
+        api2 = FakeApi()
+        self.handle(api2, make_message("@Lia_Friend"))
+        self.assertEqual(api2.methods(), ["sendMessage"])
+        payload = api2.payloads("sendMessage")[0]
+        self.assertEqual(payload["text"], "✅ @lia_friend добавлен в белый список.")
+        self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "wl:del:lia_friend")
+        self.assertTrue(self.store.contains("LIA_FRIEND"))
+        self.assertEqual(self.pending, {})
+        saved = json.loads((self.tmp_path / "whitelist.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["guests"], ["lia_friend"])
+        self.assertEqual(saved["admins"], ["g0jor", "avagiiiiaaan"])
+
+        # повторное добавление — «уже в белом списке», дубля нет
+        api3 = FakeApi()
+        self.handle(api3, make_message("/whitelist_add @Lia_Friend"))
+        self.assertEqual(api3.payloads("sendMessage")[0]["text"], "ℹ️ @lia_friend уже в белом списке.")
+        self.assertEqual(self.store.sorted_guests(), ["lia_friend"])
+
+    def test_admin_command_flow_validation_cancel_and_admin_target(self):
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_add"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], WL_PROMPT)
+        self.assertIn(42, self.pending)
+
+        # некорректный username — подсказка, ожидание сохраняется
+        api = FakeApi()
+        self.handle(api, make_message("это не юзернейм"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], bot.WHITELIST_INVALID_TEXT)
+        self.assertIn(42, self.pending)
+
+        # /cancel отменяет ожидание
+        api = FakeApi()
+        self.handle(api, make_message("/cancel"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], bot.WHITELIST_CANCELLED_TEXT)
+        self.assertEqual(self.pending, {})
+
+        # после отмены @Username — уже обычное сообщение (меню), никого не добавляем
+        api = FakeApi()
+        self.handle(api, make_message("@Lia_Friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+        self.assertFalse(self.store.contains("lia_friend"))
+
+        # владелец в качестве цели — не гость
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_add @G0JOR"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], "ℹ️ @g0jor — владелец бота, доступ уже есть.")
+        self.assertEqual(self.store.sorted_guests(), [])
+
+        # короткий/невалидный username в команде
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_add @ab"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], bot.WHITELIST_INVALID_TEXT)
+
+        # другая slash-команда во время ожидания сбрасывает ожидание и обрабатывается обычно
+        self.pending[42] = 1e18
+        api = FakeApi()
+        bot.handle_update(TOKEN, URL, make_message("/start"), api=api, whitelist=self.store, pending=self.pending, now=1e18 + 1)
+        self.assertEqual(self.pending, {})
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+
+    def test_added_guest_gets_buttons_but_no_whitelist_button(self):
+        self.store.add("Lia_Friend")
+        guest = {"id": 501, "username": "lIA_fRIEND"}  # регистр не важен
+        api = FakeApi()
+        self.handle(api, make_message("/start", user_id=501, username=guest["username"]))
+        self.assertEqual(api.methods(), ["sendMessage"])
+        payload = api.payloads("sendMessage")[0]
+        self.assertEqual(payload["text"], GREETING_HTML)
+        rows = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0], [
+            {"text": BUTTON, "web_app": {"url": URL}},
+            {"text": SECRET_BUTTON, "web_app": {"url": SECRET_URL}},
+        ])
+        self.assertNotIn("wl:add", json.dumps(payload, ensure_ascii=False))
+
+        # обычный текст гостю — снова меню; callback — тоже меню без кнопки белого списка
+        api = FakeApi()
+        self.handle(api, make_message("спасибо", user_id=501, username="Lia_Friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GREETING_HTML)
+        api = FakeApi()
+        self.handle(api, make_callback("menu", user_id=501, username="Lia_Friend"))
+        self.assertEqual(api.methods(), ["answerCallbackQuery", "sendMessage"])
+        self.assertEqual(len(api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"]), 1)
+
+    def test_guest_cannot_add_remove_or_open_whitelist(self):
+        self.store.add("lia_friend")
+        self.store.add("other_guest")
+        guest = dict(user_id=501, username="Lia_Friend")
+        for update in (
+            make_message("/whitelist_add @third_user", **guest),
+            make_message("/whitelist_add", **guest),
+            make_message("/wl_add @third_user", **guest),
+            make_message("/whitelist", **guest),
+            make_message("/whitelist_remove @other_guest", **guest),
+            make_message("/cancel", **guest),
+            make_callback("wl:add", **guest),
+            make_callback("wl:del:other_guest", **guest),
+            make_callback("wl:cancel", **guest),
+        ):
+            api = FakeApi()
+            self.handle(api, update)
+            msgs = api.payloads("sendMessage")
+            self.assertEqual(len(msgs), 1, f"guest must get exactly one refusal for {update}")
+            self.assertEqual(msgs[0]["text"], GBOT_DENIED)
+            self.assertNotIn("reply_markup", msgs[0])
+            self.assertEqual(self.store.sorted_guests(), ["lia_friend", "other_guest"])
+            self.assertEqual(self.pending, {})
+
+    def test_stranger_blocked_no_buttons_or_links(self):
+        stranger = dict(user_id=900, username="SomeStranger")
+        for cmd in ("/start", "/open", "/gift", "/help", "/start@for_my_girl_ai ref"):
+            api = FakeApi()
+            self.handle(api, make_message(cmd, **stranger))
+            self.assertEqual(api.methods(), ["sendMessage"], cmd)
+            payload = api.payloads("sendMessage")[0]
+            self.assertEqual(payload["text"], DENIED_TEXT)
+            self.assertNotIn("reply_markup", payload)
+            self.assertNotIn("http", json.dumps(payload))
+
+        # прочие сообщения постороннему — тишина
+        api = FakeApi()
+        self.handle(api, make_message("привет", **stranger))
+        self.assertEqual(api.calls, [])
+        # пользователь без username тоже посторонний
+        api = FakeApi()
+        self.handle(api, make_message("/start", user_id=901, username=None))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], DENIED_TEXT)
+        self.assertNotIn("reply_markup", api.payloads("sendMessage")[0])
+        # callback от постороннего — только answerCallbackQuery, без сообщений
+        api = FakeApi()
+        self.handle(api, make_callback("wl:add", **stranger))
+        self.assertEqual(api.methods(), ["answerCallbackQuery"])
+        api = FakeApi()
+        self.handle(api, make_callback("menu", **stranger))
+        self.assertEqual(api.methods(), ["answerCallbackQuery"])
+        # /whitelist_add от постороннего — игнор, не отказ с подсказкой
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_add @someone_else", **stranger))
+        self.assertEqual(api.calls, [])
+        self.assertEqual(self.pending, {})
+
+    def test_whitelist_persists_to_file_and_survives_restart(self):
+        self.assertTrue(self.store.add("New_Guest_1"))
+        path = self.tmp_path / "whitelist.json"
+        self.assertTrue(path.is_file())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["guests"], ["new_guest_1"])
+        self.assertEqual(data["admins"], ["g0jor", "avagiiiiaaan"])
+        # никаких временных файлов после атомарной записи
+        leftovers = [p.name for p in self.tmp_path.iterdir() if ".tmp." in p.name]
+        self.assertEqual(leftovers, [])
+        # «перезапуск»: новый экземпляр читает файл с диска
+        restarted = bot.WhitelistStore(path)
+        self.assertTrue(restarted.contains("@NEW_GUEST_1"))
+        self.assertEqual(bot.user_access({"id": 700, "username": "New_Guest_1"}, restarted), "guest")
+        self.assertEqual(bot.user_access({"id": 700, "username": "New_Guest_1"}, bot.WhitelistStore(self.tmp_path / "missing.json")), "denied")
+        # битый файл не роняет загрузку
+        broken = self.tmp_path / "broken.json"
+        broken.write_text("{not json", encoding="utf-8")
+        self.assertEqual(bot.WhitelistStore(broken).sorted_guests(), [])
+
+    def test_remove_guest_via_button_and_command(self):
+        self.store.add("lia_friend")
+        # кнопка «Удалить @lia_friend» в подтверждении
+        api = FakeApi()
+        self.handle(api, make_callback("wl:del:lia_friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], "🗑 @lia_friend удалён из белого списка.")
+        self.assertFalse(self.store.contains("lia_friend"))
+        self.assertEqual(json.loads((self.tmp_path / "whitelist.json").read_text(encoding="utf-8"))["guests"], [])
+        # гость после удаления снова заблокирован
+        api = FakeApi()
+        self.handle(api, make_message("/start", user_id=501, username="Lia_Friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], DENIED_TEXT)
+        # удаление команды: нет в списке / админ
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_remove @lia_friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], "ℹ️ @lia_friend нет в белом списке.")
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_remove @G0jor"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], "ℹ️ @g0jor — владелец бота, доступ уже есть.")
+        self.assertFalse(self.store.contains("g0jor"))
+        # удаление команды: успех
+        self.store.add("lia_friend")
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist_remove @Lia_Friend"))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], "🗑 @lia_friend удалён из белого списка.")
+        self.assertEqual(self.store.sorted_guests(), [])
+
+    def test_allowed_user_ids_env_grants_guest_access(self):
+        os.environ["ALLOWED_USER_IDS"] = "123, 456; 789"
+        self.assertEqual(bot.allowed_user_ids(), {123, 456, 789})
+        self.assertEqual(bot.user_access({"id": 456}), "guest")
+        self.assertEqual(bot.user_access({"id": 457, "username": "nobody"}), "denied")
+        api = FakeApi()
+        self.handle(api, make_message("/start", user_id=456, username=None))
+        rows = api.payloads("sendMessage")[0]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1]["web_app"]["url"], SECRET_URL)
+        # по id из env — только гостевые права, не владельческие
+        api = FakeApi()
+        self.handle(api, make_callback("wl:add", user_id=456, username=None))
+        self.assertEqual(api.payloads("sendMessage")[0]["text"], GBOT_DENIED)
+        self.assertEqual(self.pending, {})
+        # владелец по username остаётся владельцем
+        self.assertEqual(bot.user_access({"id": 42, "username": "G0JOR"}), "admin")
+
+    def test_whitelist_list_command_and_cli(self):
+        self.store.add("lia_friend")
+        api = FakeApi()
+        self.handle(api, make_message("/whitelist"))
+        text = api.payloads("sendMessage")[0]["text"]
+        self.assertIn("Владельцы: @g0jor, @avagiiiiaaan", text)
+        self.assertIn("Гости: @lia_friend", text)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = bot.main(["--whitelist-add", "@New_Guest_1"])
+        self.assertEqual(code, 0)
+        self.assertIn("✅ @new_guest_1 добавлен в белый список.", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = bot.main(["--whitelist-list"])
+        self.assertEqual(code, 0)
+        self.assertIn("@new_guest_1", out.getvalue())
+        self.assertIn("@lia_friend", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = bot.main(["--status"])
+        self.assertEqual(code, 0)
+        self.assertIn("Владельцы (admins): @g0jor, @avagiiiiaaan", out.getvalue())
+        self.assertIn("Гости (whitelist.json): @lia_friend, @new_guest_1", out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = bot.main(["--whitelist-remove", "@Lia_Friend"])
+        self.assertEqual(code, 0)
+        self.assertIn("🗑 @lia_friend удалён из белого списка.", out.getvalue())
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = bot.main(["--whitelist-add", "@ab"])
+        self.assertEqual(code, 2)
+        self.assertIn("Некорректный username", err.getvalue())
+
+    def test_remote_sync_uses_github_contents_api_when_enabled(self):
+        os.environ["GITHUB_TOKEN"] = "ghs_test_token"
+        os.environ["GITHUB_REPOSITORY"] = "G0JOR/bloom-for-tea"
+        os.environ["WHITELIST_BRANCH"] = "main"
+        calls = []
+
+        def fake_api(method, url, token, payload=None):
+            calls.append((method, url, token, payload))
+            if method == "GET":
+                err = urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
+                err.close()
+                raise err
+            return {"content": {"sha": "newsha"}}
+
+        content = self.store.to_json()
+        self.assertTrue(bot.sync_whitelist_to_github(self.tmp_path / "whitelist.json", content, api=fake_api))
+        self.assertEqual(calls[0][0], "GET")
+        self.assertIn("/contents/whitelist.json?ref=main", calls[0][1])
+        self.assertEqual(calls[1][0], "PUT")
+        put = calls[1][3]
+        self.assertEqual(put["branch"], "main")
+        self.assertNotIn("sha", put)  # файла ещё не было → без sha
+        import base64
+        self.assertEqual(base64.b64decode(put["content"]).decode("utf-8"), content)
+
+        # если файл уже есть — PUT с sha
+        calls.clear()
+        def fake_api_existing(method, url, token, payload=None):
+            calls.append((method, url, token, payload))
+            return {"sha": "oldsha"} if method == "GET" else {"content": {"sha": "newsha"}}
+        self.assertTrue(bot.sync_whitelist_to_github(self.tmp_path / "whitelist.json", content, api=fake_api_existing))
+        self.assertEqual(calls[1][3]["sha"], "oldsha")
+
+        # без токена/репозитория синк не выполняется
+        os.environ.pop("GITHUB_TOKEN", None)
+        self.assertFalse(bot.sync_whitelist_to_github(self.tmp_path / "whitelist.json", content, api=fake_api_existing))
+
+        # сохранение стора в облачном режиме вызывает синк
+        os.environ["GITHUB_TOKEN"] = "ghs_test_token"
+        os.environ["WHITELIST_SYNC_GITHUB"] = "1"
+        with mock.patch.object(bot, "sync_whitelist_to_github", return_value=True) as synced:
+            with redirect_stdout(io.StringIO()):
+                self.store.add("cloud_guest")
+        self.assertEqual(synced.call_count, 1)
+        self.assertEqual(synced.call_args[0][0], self.tmp_path / "whitelist.json")
+        self.assertIn("cloud_guest", synced.call_args[0][1])
+
+    def test_poll_loop_passes_shared_whitelist_and_pending(self):
+        state = {"n": 0}
+
+        def get_updates(payload=None):
+            state["n"] += 1
+            if state["n"] == 1:
+                return [make_message("/start")]
+            return []
+
+        api = FakeApi({"getUpdates": get_updates})
+        with mock.patch.object(bot.time, "sleep", return_value=None):
+            with redirect_stdout(io.StringIO()):
+                bot.poll_loop(TOKEN, URL, api=api, max_runtime=0.05)
+        sent = api.payloads("sendMessage")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["text"], GREETING_HTML)
+        self.assertEqual(sent[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"], "wl:add")
 
     # ── настройка бота ─────────────────────────────────────────────
     def test_setup_bot_configures_menu_and_commands(self):

@@ -36,7 +36,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write   # нужно, чтобы бот коммитил whitelist.json в main (белый список переживает перезапуск)
   actions: write
 
 concurrency:
@@ -69,6 +69,11 @@ jobs:
           WEBAPP_URL: https://g0jor.github.io/bloom-for-tea/
           PYTHONUNBUFFERED: "1"
           MINUTES: ${{ inputs.minutes || '330' }}
+          # Динамический белый список: бот пишет whitelist.json и коммитит его в main через GitHub API
+          WHITELIST_SYNC_GITHUB: "1"
+          WHITELIST_BRANCH: main
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail

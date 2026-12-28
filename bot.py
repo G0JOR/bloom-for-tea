@@ -6,6 +6,11 @@ bloom-for-tea — Telegram-бот для Mini App «Для тебя Лия 🌸�
   /start (или любое сообщение в личке) → «Добро пожаловать, госпожа💝 что вы желаете?»
   + inline-кнопки «Увидеть подарок» (роза) и «Секрет» (secret.html?view=secret).
 
+Доступ по белому списку:
+  владельцы @G0jor и @avagiiiiaaan — подарок, секрет и управление белым списком;
+  гости из whitelist.json (или ALLOWED_USER_IDS из .env) — только подарок и секрет;
+  остальные — «Этот бот создан не для тебя 🔒» (без кнопок и ссылок); группы игнорируются.
+
 Работает только на стандартной библиотеке Python 3.8+ (без pip-зависимостей).
 Токен берётся из переменных окружения или из файла .env рядом со скриптом.
 
@@ -17,25 +22,29 @@ bloom-for-tea — Telegram-бот для Mini App «Для тебя Лия 🌸�
     python bot.py --send CHAT_ID   отправить «Добро пожаловать, госпожа💝 что вы желаете?»
                                    с кнопкой «Увидеть подарок» (web_app)
     python bot.py --delete-webhook снять webhook, чтобы заработал long polling
-    python bot.py --status         показать текущую конфигурацию (без секретов)
+    python bot.py --status         показать текущую конфигурацию (без секретов) и белый список
+    python bot.py --whitelist-list | --whitelist-add USER | --whitelist-remove USER
     python bot.py --dry-run        показать готовые payload-ы, не обращаясь к Telegram
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
+WHITELIST_PATH = ROOT / "whitelist.json"  # динамический белый список (гости), переживает перезапуск
 
 # ── Тексты сообщений ────────────────────────────────────────────────
 OFFER_TEXT_PLAIN = "Добро пожаловать, госпожа💝 что вы желаете?"
@@ -43,6 +52,25 @@ OFFER_TEXT_HTML = f"<b>{OFFER_TEXT_PLAIN}</b>"
 OFFER_BUTTON_TEXT = "Увидеть подарок"
 SECRET_BUTTON_TEXT = "Секрет"
 MENU_BUTTON_TEXT = "Увидеть подарок"
+
+# ── Доступ и белый список ───────────────────────────────────────────
+# Владельцы (admins): только им доступны кнопка/команды белого списка.
+ADMIN_USERNAMES: Tuple[str, ...] = ("g0jor", "avagiiiiaaan")
+ACCESS_DENIED_TEXT = "Этот бот создан не для тебя 🔒"
+WHITELIST_BUTTON_TEXT = "Добавить в белый список"
+WHITELIST_PROMPT_TEXT = "Напишите @Username человека, которого хотите добавить в белый список бота"
+WHITELIST_GUEST_DENIED_TEXT = "⛔ Добавлять людей в белый список могут только владельцы бота."
+WHITELIST_CANCELLED_TEXT = "Добавление отменено."
+WHITELIST_INVALID_TEXT = "Некорректный username. Напишите @username (5–32 символа: латиница, цифры, «_») или /cancel для отмены."
+WHITELIST_ADDED_TEMPLATE = "✅ @{username} добавлен в белый список."
+WHITELIST_ALREADY_TEMPLATE = "ℹ️ @{username} уже в белом списке."
+WHITELIST_ALREADY_ADMIN_TEMPLATE = "ℹ️ @{username} — владелец бота, доступ уже есть."
+WHITELIST_REMOVED_TEMPLATE = "🗑 @{username} удалён из белого списка."
+WHITELIST_NOT_FOUND_TEMPLATE = "ℹ️ @{username} нет в белом списке."
+WHITELIST_REMOVE_BUTTON_TEMPLATE = "Удалить @{username}"
+WHITELIST_SYNC_FLAG = "WHITELIST_SYNC_GITHUB"  # = "1" в облаке: коммитить whitelist.json через GitHub API
+USERNAME_RE = re.compile(r"^[a-z0-9_]{5,32}$")
+PENDING_TTL_SECONDS = 900.0  # сколько владелец может вводить @Username после нажатия кнопки
 
 BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "start", "description": "Увидеть подарок"},
@@ -187,6 +215,217 @@ def explain_telegram_error(exc: TelegramError) -> str:
     return f"❌ Ошибка Telegram ({exc.method}): {exc.description}"
 
 
+# ── Доступ и белый список ──────────────────────────────────────────
+def normalize_username(raw: Any) -> str:
+    """'@G0jor' / 'g0jor' / '@Avagiiiiaaan' → нижний регистр без ведущих @."""
+    return str(raw or "").strip().lower().lstrip("@")
+
+
+def is_valid_username(raw: Any) -> bool:
+    return bool(USERNAME_RE.match(normalize_username(raw)))
+
+
+def is_admin_username(raw: Any) -> bool:
+    return normalize_username(raw) in ADMIN_USERNAMES
+
+
+def allowed_user_ids() -> Set[int]:
+    """Опциональный числовой белый список из .env: ALLOWED_USER_IDS=123,456."""
+    raw = os.environ.get("ALLOWED_USER_IDS") or ""
+    ids: Set[int] = set()
+    for part in re.split(r"[\s,;]+", raw.strip()):
+        if part and re.fullmatch(r"-?\d+", part):
+            ids.add(int(part))
+    return ids
+
+
+def user_id_int(user: Optional[Dict[str, Any]]) -> Optional[int]:
+    uid = (user or {}).get("id")
+    try:
+        return int(uid) if uid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _github_api_call(method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "bloom-for-tea-bot",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def sync_whitelist_to_github(
+    path: Path,
+    content: str,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """В облаке (GitHub Actions) сохранить whitelist.json коммитом в ветку,
+    чтобы динамический белый список переживал перезапуск/новый запуск раннера."""
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not token or not repo:
+        return False
+    branch = (os.environ.get("WHITELIST_BRANCH") or "main").strip() or "main"
+    call = api or _github_api_call
+    base = f"https://api.github.com/repos/{repo}/contents/{path.name}"
+    sha: Optional[str] = None
+    try:
+        info = call("GET", f"{base}?ref={branch}", token, None)
+        if isinstance(info, dict):
+            sha = info.get("sha")
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if exc.code != 404:
+            raise
+    payload: Dict[str, Any] = {
+        "message": "chore(bot): update whitelist.json",
+        "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    call("PUT", base, token, payload)
+    return True
+
+
+class WhitelistStore:
+    """Динамический белый список гостей (username в нижнем регистре) в whitelist.json.
+
+    Запись атомарная: временный файл в той же папке + fsync + os.replace.
+    Владельцы (ADMIN_USERNAMES) гостями не хранятся и удалить их нельзя.
+    """
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else WHITELIST_PATH
+        self.guests: Set[str] = set()
+        self.load()
+
+    def load(self) -> None:
+        self.guests = set()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        items = data.get("guests", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return
+        for item in items:
+            u = normalize_username(item)
+            if is_valid_username(u) and u not in ADMIN_USERNAMES:
+                self.guests.add(u)
+
+    def to_json(self) -> str:
+        payload = {
+            "version": 1,
+            "admins": list(ADMIN_USERNAMES),
+            "guests": sorted(self.guests),
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    def save(self) -> None:
+        content = self.to_json()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}")
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        if (os.environ.get(WHITELIST_SYNC_FLAG) or "").strip() == "1":
+            try:
+                if sync_whitelist_to_github(self.path, content):
+                    print("☁️ whitelist.json отправлен в GitHub")
+            except Exception as exc:  # сеть/права — не роняем бота, локальный файл уже сохранён
+                print(f"⚠️ Не удалось сохранить whitelist.json в GitHub: {exc}")
+
+    def contains(self, username: Any) -> bool:
+        return normalize_username(username) in self.guests
+
+    def add(self, username: Any) -> bool:
+        u = normalize_username(username)
+        if not is_valid_username(u) or u in ADMIN_USERNAMES or u in self.guests:
+            return False
+        self.guests.add(u)
+        self.save()
+        return True
+
+    def remove(self, username: Any) -> bool:
+        u = normalize_username(username)
+        if u in self.guests:
+            self.guests.discard(u)
+            self.save()
+            return True
+        return False
+
+    def sorted_guests(self) -> List[str]:
+        return sorted(self.guests)
+
+
+_whitelist_store_cache: Optional[WhitelistStore] = None
+
+
+def get_whitelist_store(path: Optional[Path] = None) -> WhitelistStore:
+    """Общий экземпляр хранилища (или новый, если путь переопределён — удобно для тестов)."""
+    global _whitelist_store_cache
+    target = Path(path) if path is not None else WHITELIST_PATH
+    if _whitelist_store_cache is None or _whitelist_store_cache.path != target:
+        _whitelist_store_cache = WhitelistStore(target)
+    return _whitelist_store_cache
+
+
+def user_access(user: Optional[Dict[str, Any]], whitelist: Optional[WhitelistStore] = None) -> str:
+    """'admin' — владелец (@G0jor / @avagiiiiaaan), 'guest' — добавленный гость
+    или user_id из ALLOWED_USER_IDS, 'denied' — всем остальным доступ закрыт."""
+    u = user or {}
+    if is_admin_username(u.get("username")):
+        return "admin"
+    uid = user_id_int(u)
+    if uid is not None and uid in allowed_user_ids():
+        return "guest"
+    if whitelist is not None and whitelist.contains(u.get("username")):
+        return "guest"
+    return "denied"
+
+
+_pending_add: Dict[int, float] = {}  # user_id владельца → время нажатия «Добавить в белый список»
+
+
+def format_whitelist(store: WhitelistStore) -> str:
+    guests = store.sorted_guests()
+    lines = [
+        "Белый список бота:",
+        "Владельцы: " + ", ".join("@" + a for a in ADMIN_USERNAMES),
+        "Гости: " + (", ".join("@" + g for g in guests) if guests else "—"),
+    ]
+    ids = sorted(allowed_user_ids())
+    if ids:
+        lines.append("ID из ALLOWED_USER_IDS: " + ", ".join(str(i) for i in ids))
+    lines.append("Добавить: «" + WHITELIST_BUTTON_TEXT + "» или /whitelist_add @username")
+    lines.append("Удалить: /whitelist_remove @username")
+    return "\n".join(lines)
+
+
 # ── Логика подарка ──────────────────────────────────────────────────
 def secret_view_url(webapp_url: str) -> str:
     """URL второго экрана: тот же Mini App с ?view=secret (существующие query сохраняются)."""
@@ -201,14 +440,15 @@ def build_offer_message(
     webapp_url: str,
     *,
     private_chat: bool = True,
+    admin: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     """
-    Приглашение для Лии:
+    Приглашение для Лии (только для владельцев и гостей из белого списка):
       «Добро пожаловать, госпожа💝 что вы желаете?» (жирный HTML)
       + ряд из двух inline-кнопок:
           «Увидеть подарок» → web_app: {url: WEBAPP_URL}
           «Секрет»          → web_app: {url: WEBAPP_URL?view=secret}
-    В группах Telegram не показывает web_app-кнопки, поэтому там используем обычные url-кнопки.
+      + для владельцев (admin=True) второй ряд: «Добавить в белый список» (callback_data wl:add).
     """
     if not webapp_url.startswith("https://"):
         raise ConfigError("WEBAPP_URL должен начинаться с https://")
@@ -221,13 +461,17 @@ def build_offer_message(
         offer_button = {"text": OFFER_BUTTON_TEXT, "url": webapp_url}
         secret_button = {"text": SECRET_BUTTON_TEXT, "url": secret_url}
 
+    rows: List[List[Dict[str, Any]]] = [[offer_button, secret_button]]
+    if admin:
+        rows.append([{"text": WHITELIST_BUTTON_TEXT, "callback_data": "wl:add"}])
+
     return (
         "sendMessage",
         {
             "chat_id": chat_id,
             "text": OFFER_TEXT_HTML,
             "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": [[offer_button, secret_button]]},
+            "reply_markup": {"inline_keyboard": rows},
         },
     )
 
@@ -238,10 +482,11 @@ def send_offer(
     webapp_url: str,
     *,
     private_chat: bool = True,
+    admin: bool = False,
     api: Optional[Callable[..., Any]] = None,
 ) -> Any:
-    """Отправить приглашение с кнопкой «Увидеть подарок» (открывает Mini App)."""
-    method, payload = build_offer_message(chat_id, webapp_url, private_chat=private_chat)
+    """Отправить приглашение с кнопками «Увидеть подарок» и «Секрет» (владельцу — ещё и белый список)."""
+    method, payload = build_offer_message(chat_id, webapp_url, private_chat=private_chat, admin=admin)
     return (api or api_call)(token, method, payload)
 
 
@@ -251,8 +496,17 @@ def send_text(
     text: str,
     *,
     api: Optional[Callable[..., Any]] = None,
+    remove_username: Optional[str] = None,
 ) -> Any:
-    return (api or api_call)(token, "sendMessage", {"chat_id": chat_id, "text": text})
+    payload: Dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if remove_username:
+        payload["reply_markup"] = {
+            "inline_keyboard": [[{
+                "text": WHITELIST_REMOVE_BUTTON_TEMPLATE.format(username=remove_username),
+                "callback_data": "wl:del:" + remove_username,
+            }]]
+        }
+    return (api or api_call)(token, "sendMessage", payload)
 
 
 # ── Обработка апдейтов ──────────────────────────────────────────────
@@ -263,32 +517,114 @@ def _command_of(text: str) -> str:
     return ""
 
 
+def _command_arg(text: str) -> str:
+    parts = text.strip().split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _pending_valid(pend: Dict[int, float], uid: Optional[int], now_ts: float) -> bool:
+    if uid is None or uid not in pend:
+        return False
+    if now_ts - pend[uid] > PENDING_TTL_SECONDS:
+        pend.pop(uid, None)
+        return False
+    return True
+
+
+def _add_guest_and_reply(
+    token: str,
+    chat_id: Any,
+    candidate: str,
+    store: WhitelistStore,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+) -> str:
+    """Добавить гостя в белый список и ответить владельцу с кнопкой удаления."""
+    u = normalize_username(candidate)
+    if is_admin_username(u):
+        send_text(token, chat_id, WHITELIST_ALREADY_ADMIN_TEMPLATE.format(username=u), api=api)
+        return "admin"
+    if store.contains(u):
+        send_text(token, chat_id, WHITELIST_ALREADY_TEMPLATE.format(username=u), api=api, remove_username=u)
+        return "exists"
+    store.add(u)
+    send_text(token, chat_id, WHITELIST_ADDED_TEMPLATE.format(username=u), api=api, remove_username=u)
+    return "added"
+
+
 def handle_update(
     token: str,
     webapp_url: str,
     update: Dict[str, Any],
     *,
     api: Optional[Callable[..., Any]] = None,
+    whitelist: Optional[WhitelistStore] = None,
+    pending: Optional[Dict[int, float]] = None,
+    now: Optional[float] = None,
 ) -> None:
-    """Обработать один update из getUpdates."""
+    """Обработать один update из getUpdates.
+
+    Доступ: владельцы (@G0jor, @avagiiiiaaan) — подарок, секрет и управление белым списком;
+    гости (whitelist.json или ALLOWED_USER_IDS) — только подарок и секрет;
+    все остальные — без кнопок и ссылок (на /start — нейтральный отказ).
+    Группы и каналы игнорируются полностью.
+    """
     call = api or api_call
+    store = whitelist if whitelist is not None else get_whitelist_store()
+    pend = pending if pending is not None else _pending_add
+    now_ts = time.time() if now is None else float(now)
 
     if "callback_query" in update:
         cq = update["callback_query"]
+        cq_data = str(cq.get("data") or "")
+        user = cq.get("from") or {}
+        access = user_access(user, store)
+        uid = user_id_int(user)
         try:
             call(token, "answerCallbackQuery", {"callback_query_id": cq.get("id", "")})
         except TelegramError:
             pass
         message = cq.get("message") or {}
         chat = message.get("chat") or {}
-        if chat.get("id") is not None:
-            send_offer(
-                token,
-                chat["id"],
-                webapp_url,
-                private_chat=chat.get("type", "private") == "private",
-                api=call,
-            )
+        chat_id = chat.get("id")
+        is_private = chat.get("type", "private") == "private"
+        # Никаких кнопок/ссылок в группы и посторонним.
+        if chat_id is None or not is_private or access == "denied":
+            return
+
+        if cq_data == "wl:add":
+            if access != "admin":
+                send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+                return
+            if uid is not None:
+                pend[uid] = now_ts
+            send_text(token, chat_id, WHITELIST_PROMPT_TEXT, api=call)
+            return
+
+        if cq_data.startswith("wl:del:"):
+            if access != "admin":
+                send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+                return
+            target = normalize_username(cq_data.split(":", 2)[2])
+            if is_admin_username(target):
+                send_text(token, chat_id, WHITELIST_ALREADY_ADMIN_TEMPLATE.format(username=target), api=call)
+            elif store.remove(target):
+                send_text(token, chat_id, WHITELIST_REMOVED_TEMPLATE.format(username=target), api=call)
+            else:
+                send_text(token, chat_id, WHITELIST_NOT_FOUND_TEMPLATE.format(username=target), api=call)
+            return
+
+        if cq_data == "wl:cancel":
+            if access != "admin":
+                send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+                return
+            if uid is not None:
+                pend.pop(uid, None)
+            send_text(token, chat_id, WHITELIST_CANCELLED_TEXT, api=call)
+            return
+
+        # Любая другая кнопка — снова показать меню (владельцу — с кнопкой белого списка).
+        send_offer(token, chat_id, webapp_url, private_chat=True, admin=(access == "admin"), api=call)
         return
 
     message = update.get("message") or update.get("edited_message")
@@ -300,11 +636,20 @@ def handle_update(
     if chat_id is None:
         return
     is_private = chat.get("type", "private") == "private"
+    if not is_private:
+        return  # группы/каналы: бот работает только в личке, посторонние ничего не получают
+
+    user = message.get("from") or {}
+    access = user_access(user, store)
+    uid = user_id_int(user)
     text = (message.get("text") or message.get("caption") or "").strip()
     command = _command_of(text)
+    arg = _command_arg(text)
 
     if command == "/id":
-        user = message.get("from") or {}
+        if access == "denied":
+            send_text(token, chat_id, ACCESS_DENIED_TEXT, api=call)
+            return
         send_text(
             token,
             chat_id,
@@ -314,15 +659,99 @@ def handle_update(
         )
         return
 
+    # Владелец в состоянии ожидания @Username после кнопки «Добавить в белый список».
+    if access == "admin" and _pending_valid(pend, uid, now_ts):
+        if command == "/cancel":
+            pend.pop(uid, None)
+            send_text(token, chat_id, WHITELIST_CANCELLED_TEXT, api=call)
+            return
+        if not command:
+            candidate = normalize_username(text)
+            if is_valid_username(candidate):
+                pend.pop(uid, None)
+                _add_guest_and_reply(token, chat_id, candidate, store, api=call)
+            else:
+                send_text(token, chat_id, WHITELIST_INVALID_TEXT, api=call)
+            return
+        # другая slash-команда — сбрасываем ожидание и обрабатываем её как обычно
+        pend.pop(uid, None)
+
     if command in ("/start", "/open", "/gift", "/help"):
-        send_offer(token, chat_id, webapp_url, private_chat=is_private, api=call)
+        if access == "denied":
+            # Посторонним — только нейтральный отказ, без кнопок и ссылок.
+            send_text(token, chat_id, ACCESS_DENIED_TEXT, api=call)
+            return
+        send_offer(token, chat_id, webapp_url, private_chat=True, admin=(access == "admin"), api=call)
         return
 
-    if not is_private:
+    if command in ("/whitelist_add", "/wl_add"):
+        if access == "denied":
+            return
+        if access != "admin":
+            send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+            return
+        if arg:
+            candidate = normalize_username(arg.split()[0])
+            if not is_valid_username(candidate):
+                send_text(token, chat_id, WHITELIST_INVALID_TEXT, api=call)
+                return
+            if uid is not None:
+                pend.pop(uid, None)
+            _add_guest_and_reply(token, chat_id, candidate, store, api=call)
+        else:
+            if uid is not None:
+                pend[uid] = now_ts
+            send_text(token, chat_id, WHITELIST_PROMPT_TEXT, api=call)
         return
 
-    # В личке любое сообщение (текст, стикер, фото) снова показывает приглашение с кнопкой.
-    send_offer(token, chat_id, webapp_url, private_chat=True, api=call)
+    if command in ("/whitelist", "/wl"):
+        if access == "denied":
+            return
+        if access != "admin":
+            send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+            return
+        send_text(token, chat_id, format_whitelist(store), api=call)
+        return
+
+    if command in ("/whitelist_remove", "/whitelist_del", "/wl_remove", "/wl_del"):
+        if access == "denied":
+            return
+        if access != "admin":
+            send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+            return
+        raw_target = arg.split()[0] if arg else ""
+        target = normalize_username(raw_target)
+        if not is_valid_username(target):
+            send_text(token, chat_id, WHITELIST_INVALID_TEXT, api=call)
+            return
+        if is_admin_username(target):
+            send_text(token, chat_id, WHITELIST_ALREADY_ADMIN_TEMPLATE.format(username=target), api=call)
+        elif store.remove(target):
+            send_text(token, chat_id, WHITELIST_REMOVED_TEMPLATE.format(username=target), api=call)
+        else:
+            send_text(token, chat_id, WHITELIST_NOT_FOUND_TEMPLATE.format(username=target), api=call)
+        return
+
+    if command == "/cancel":
+        if access == "denied":
+            return
+        if access != "admin":
+            send_text(token, chat_id, WHITELIST_GUEST_DENIED_TEXT, api=call)
+            return
+        if uid is not None:
+            pend.pop(uid, None)
+        send_text(token, chat_id, WHITELIST_CANCELLED_TEXT, api=call)
+        return
+
+    if access == "denied":
+        # Посторонним в личке — тишина (кроме /start-подобных команд и /id выше).
+        return
+
+    if command.startswith("/") and command not in ("/start", "/open", "/gift", "/help"):
+        return  # неизвестные команды гостей/владельцев не спамим меню
+
+    # В личке любое сообщение (текст, стикер, фото) от владельца/гостя снова показывает приглашение.
+    send_offer(token, chat_id, webapp_url, private_chat=True, admin=(access == "admin"), api=call)
 
 
 def poll_loop(
@@ -334,6 +763,8 @@ def poll_loop(
 ) -> None:
     """Long polling getUpdates. max_runtime > 0 — остановиться через N секунд (для GitHub Actions)."""
     call = api or api_call
+    store = get_whitelist_store()
+    pending: Dict[int, float] = {}
     deadline = time.monotonic() + max_runtime if max_runtime > 0 else None
     print("✨ Бот запущен. Открой чат с ботом в Telegram и нажми /start (Ctrl+C — остановить).")
     offset = 0
@@ -367,7 +798,7 @@ def poll_loop(
         for update in updates or []:
             try:
                 offset = max(offset, int(update.get("update_id", 0)) + 1)
-                handle_update(token, webapp_url, update, api=call)
+                handle_update(token, webapp_url, update, api=call, whitelist=store, pending=pending)
             except ConfigError as exc:
                 print(f"⚠️ {exc}")
             except TelegramError as exc:
@@ -470,6 +901,9 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--delete-webhook", action="store_true", help="снять webhook, чтобы заработал long polling")
     group.add_argument("--send", metavar="CHAT_ID", help="отправить приглашение с кнопкой «Увидеть подарок» в чат CHAT_ID")
     group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
+    group.add_argument("--whitelist-list", action="store_true", help="показать белый список гостей и выйти")
+    group.add_argument("--whitelist-add", metavar="USERNAME", help="добавить @username в белый список (локально, без Telegram)")
+    group.add_argument("--whitelist-remove", metavar="USERNAME", help="удалить @username из белого списка (локально, без Telegram)")
     parser.add_argument("--dry-run", action="store_true", help="показать payload-ы сообщений и выйти (можно вместе с --send CHAT_ID)")
     parser.add_argument("--max-runtime", type=float, default=0.0, metavar="SECONDS", help="для polling: выйти через N секунд (0 — без лимита; для GitHub Actions)")
     return parser
@@ -487,9 +921,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.status:
         token_set = bool((os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip())
+        store = get_whitelist_store()
         print(f"BOT_TOKEN: {'задан' if token_set else 'НЕ задан'}")
         print(f"WEBAPP_URL: {os.environ.get('WEBAPP_URL') or 'НЕ задан'}")
         print(f"BOT_USERNAME: {os.environ.get('BOT_USERNAME') or 'не сохранён (появится после --setup)'}")
+        print("Владельцы (admins): " + ", ".join("@" + a for a in ADMIN_USERNAMES))
+        guests = store.sorted_guests()
+        print("Гости (whitelist.json): " + (", ".join("@" + g for g in guests) if guests else "—"))
+        print(f"WHITELIST_PATH: {store.path}" + ("" if store.path.exists() else " (файла ещё нет)"))
+        ids = sorted(allowed_user_ids())
+        print("ALLOWED_USER_IDS: " + (", ".join(str(i) for i in ids) if ids else "—"))
+        return 0
+
+    if args.whitelist_list:
+        store = get_whitelist_store()
+        print(format_whitelist(store))
+        return 0
+
+    if args.whitelist_add is not None or args.whitelist_remove is not None:
+        store = get_whitelist_store()
+        if args.whitelist_add is not None:
+            u = normalize_username(args.whitelist_add)
+            if not is_valid_username(u):
+                print(WHITELIST_INVALID_TEXT, file=sys.stderr)
+                return 2
+            if is_admin_username(u):
+                print(WHITELIST_ALREADY_ADMIN_TEMPLATE.format(username=u))
+                return 0
+            added = store.add(u)
+            print(WHITELIST_ADDED_TEMPLATE.format(username=u) if added else WHITELIST_ALREADY_TEMPLATE.format(username=u))
+            return 0
+        u = normalize_username(args.whitelist_remove)
+        if is_admin_username(u):
+            print(WHITELIST_ALREADY_ADMIN_TEMPLATE.format(username=u))
+            return 0
+        removed = store.remove(u)
+        print(WHITELIST_REMOVED_TEMPLATE.format(username=u) if removed else WHITELIST_NOT_FOUND_TEMPLATE.format(username=u))
         return 0
 
     if args.dry_run:
@@ -497,6 +964,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         chat_id = args.send or "CHAT_ID"
         method, payload = build_offer_message(chat_id, url)
         print(method, json.dumps(payload, ensure_ascii=False))
+        print("admin_offer", json.dumps(build_offer_message(chat_id, url, admin=True)[1], ensure_ascii=False))
         print("setChatMenuButton", json.dumps({"menu_button": {"type": "web_app", "text": MENU_BUTTON_TEXT, "web_app": {"url": url}}}, ensure_ascii=False))
         return 0
 
