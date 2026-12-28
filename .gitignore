@@ -15,3 +15,11 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+
+# ── Локальные фото (никогда не коммитим и не деплоим на Pages) ──
+# Исходник портрета лежит только на диске; в репозиторий попадает
+# лишь производная сетка яркостей js/portrait_data.js (scripts/image_to_portrait.py).
+assets/her_photo.*
+*.local.jpg
+*.local.jpeg
+*.local.png
