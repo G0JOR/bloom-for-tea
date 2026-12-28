@@ -21,7 +21,7 @@
 2. Бот отвечает: **«Добро пожаловать, госпожа💝 что вы желаете?»** и показывает два ряда кнопок:
    - **«Увидеть подарок»** → открывается роза (`index.html`);
    - **«Секрет»** → открывается второй экран (`index.html?view=secret` → `secret.html`).
-3. Кнопка меню слева от поля ввода подписана **«Увидеть подарок»** и открывает розу.
+3. Menu Button «Увидеть подарок» убрана: слева от поля ввода — только стандартное меню команд (`/start — Запустить бота`), WebApp-кнопки в чате нет ни у кого (проверка: `getChatMenuButton` → `{"type": "commands"}`).
 
 ## Состав проекта
 
@@ -33,11 +33,11 @@
 | `js/portrait_data.js` | Готовая компактная сетка портрета (`vals` — 2 base-36 символа на ячейку, `glyphs` — 1 символ на ячейку, строки-признания, `aspect`, `cols`, `rows`) ≈ 12 КБ. `secret.html` читает только её — картинка в рантайме не запрашивается. |
 | `assets/her_photo.jpg` (*локально, не в git*) | Исходник портрета лежит только на диске и указан в `.gitignore` (`assets/her_photo.*`, `*.local.jpg`). На GitHub Pages не деплоится. |
 | `fonts/` | Локальный пиксельный шрифт **Pixelify Sans** (cyrillic + latin, SIL OFL 1.1) — чтобы не зависеть от внешних CDN. |
-| `bot.py` | Telegram-бот на стандартной библиотеке Python: доступ только владельцам и гостям из белого списка, кнопки «Увидеть подарок» и «Секрет», управление белым списком, `/id`, Menu Button, снятие webhook. |
+| `bot.py` | Telegram-бот на стандартной библиотеке Python: доступ только владельцам и гостям из белого списка, кнопки «Увидеть подарок» и «Секрет», управление белым списком, `/id`, меню команд вместо WebApp Menu Button, снятие webhook. |
 | `whitelist.json` | Динамический белый список гостей (`{"version":1,"admins":["g0jor","avagiiiiaaan"],"guests":[...]}`). Пишется атомарно; в облаке бот коммитит его в `main` через GitHub API, чтобы список переживал перезапуск. |
 | `.env` | Локальные настройки (`BOT_TOKEN`, `WEBAPP_URL`, `BOT_USERNAME`, опционально `ALLOWED_USER_IDS`). **Не коммитится** (в `.gitignore`). |
 | `.env.example` | Шаблон `.env`. |
-| `tests/test_bot.py` | 47 юнит-тестов бота (`unittest`, без внешних зависимостей): доступ, владельцы/гости, белый список, персистентность. |
+| `tests/test_bot.py` | 53 юнит-теста бота (`unittest`, без внешних зависимостей): доступ, владельцы/гости, белый список, персистентность, меню команд вместо WebApp Menu Button. |
 | `tests/test_portrait_script.py` | 3 теста скрипта `scripts/image_to_portrait.py` (Pillow; синтетическая картинка, реальное фото не нужно). |
 | `requirements.txt` | Пусто: `bot.py` использует только стандартную библиотеку Python 3.8+. |
 | `.github/workflows/bot-online.yml` | Облачный бот 24/7 на GitHub Actions: окно до 5 ч 30 мин, само-цепочка + cron-сторож каждые 6 часов. |
@@ -168,8 +168,7 @@
   «Удалить @username». `/cancel` — отмена; `/whitelist_add @username` — добавить сразу; `/whitelist` — показать
   список; `/whitelist_remove @username` (или кнопка удаления) — удалить гостя. Владельцев удалить нельзя.
 - `/id` — служебная команда (только для владельцев и гостей): показывает `chat_id`, `user_id` и команду для `--send`.
-- Menu Button (настраивается `--setup`): WebApp «Увидеть подарок». Список команд: `/start`.
-  (Telegram не умеет делать Menu Button разным для разных пользователей — это ограничение самого Telegram.)
+- **Menu Button:** только стандартное меню команд — `setChatMenuButton` с `{"type": "commands"}` (без `chat_id`, значит для всех приватных чатов: и владельцев, и гостей, и посторонних). WebApp-кнопка «Увидеть подарок» не устанавливается нигде: ни в `--setup`, ни при `/start`, ни в облачном workflow. Per-chat WebApp-кнопок бот не ставит; список команд: `/start — Запустить бота`. Проверить текущее состояние: `python bot.py --menu-status` (вызывает `getChatMenuButton`).
 - **Хранение в облаке:** в GitHub Actions бот при каждом изменении белого списка коммитит `whitelist.json` в `main`
   через GitHub Contents API (`WHITELIST_SYNC_GITHUB=1`, `GITHUB_TOKEN`, право `contents: write` в workflow),
   поэтому добавленные гости переживают перезапуск и переход к следующему окну polling. Локально файл просто
@@ -178,10 +177,11 @@
 ```powershell
 # из папки bloom-for-tea
 python bot.py                  # запустить бота (long polling)
-python bot.py --setup          # getMe + /start + Menu Button (WebApp) + сохранить BOT_USERNAME
+python bot.py --setup          # getMe + /start + меню команд (без WebApp-кнопки) + сохранить BOT_USERNAME
 python bot.py --send 123456789 # отправить приветствие с кнопками «Увидеть подарок» и «Секрет»
 python bot.py --get-me         # проверить BOT_TOKEN
-python bot.py --set-menu       # настроить только Menu Button
+python bot.py --remove-menu    # снять WebApp Menu Button: setChatMenuButton → {"type": "commands"} + getChatMenuButton
+python bot.py --menu-status    # показать текущую Menu Button через getChatMenuButton
 python bot.py --delete-webhook # снять webhook (Livegram и т.п.), чтобы заработал long polling
 python bot.py --status         # показать конфигурацию (без секретов) + белый список
 python bot.py --whitelist-list             # показать белый список
@@ -189,7 +189,7 @@ python bot.py --whitelist-add @username    # добавить гостя лок�
 python bot.py --whitelist-remove @username # удалить гостя локально
 python bot.py --dry-run --send 123456789   # показать готовые payload-ы (гость и владелец), не обращаясь к Telegram
 python bot.py --max-runtime 19800          # polling с автозавершением через N секунд (для облака)
-python -m unittest discover -s tests -v    # 50 тестов (47 бота + 3 скрипта портрета)
+python -m unittest discover -s tests -v    # 56 тестов (53 бота + 3 скрипта портрета)
 ```
 
 ### Бот 24/7 без ПК (GitHub Actions)
@@ -197,6 +197,7 @@ python -m unittest discover -s tests -v    # 50 тестов (47 бота + 3 с
 - **Mini App-сайты работают без ПК всегда** — оба лежат на GitHub Pages.
 - **Сам бот работает 24/7 в облаке GitHub Actions** (workflow **Bot online (cloud polling 24/7)**):
   - токен хранится в GitHub Actions secret `BOT_TOKEN` (в код и публичные логи не попадает);
+  - на старте каждого окна workflow вызывает `python bot.py --remove-menu` (`setChatMenuButton` → `{"type": "commands"}` + проверка `getChatMenuButton`), поэтому WebApp-кнопка меню не возвращается;
   - право `contents: write` нужно, чтобы бот коммитил `whitelist.json` в `main` при изменении белого списка;
   - одно окно — до 5 ч 30 мин long polling; в конце окно само запускает следующее (через `GITHUB_TOKEN`,
     право `actions: write`), пауза на стыке ~10–30 секунд; Telegram придерживает апдейты, бот отвечает

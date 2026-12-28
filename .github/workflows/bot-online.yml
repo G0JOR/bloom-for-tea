@@ -62,6 +62,11 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: python bot.py --get-me
 
+      - name: Menu button → commands (remove WebApp menu button)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: python bot.py --remove-menu
+
       - name: Run bot in cloud
         if: ${{ !inputs.check_only }}
         env:

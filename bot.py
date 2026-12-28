@@ -17,8 +17,9 @@ bloom-for-tea — Telegram-бот для Mini App «Для тебя Лия 🌸�
 Команды:
     python bot.py                  запустить бота (long polling)
     python bot.py --get-me         проверить BOT_TOKEN через getMe
-    python bot.py --setup          getMe + команда + Menu Button + сохранить username
-    python bot.py --set-menu       настроить только Menu Button (WebApp)
+    python bot.py --setup          getMe + команды + меню команд (без WebApp-кнопки) + сохранить username
+    python bot.py --remove-menu    снять WebApp Menu Button: setChatMenuButton {"type": "commands"} + getChatMenuButton
+    python bot.py --menu-status    показать текущую Menu Button через getChatMenuButton
     python bot.py --send CHAT_ID   отправить «Добро пожаловать, госпожа💝 что вы желаете?»
                                    с кнопкой «Увидеть подарок» (web_app)
     python bot.py --delete-webhook снять webhook, чтобы заработал long polling
@@ -51,7 +52,10 @@ OFFER_TEXT_PLAIN = "Добро пожаловать, госпожа💝 что �
 OFFER_TEXT_HTML = f"<b>{OFFER_TEXT_PLAIN}</b>"
 OFFER_BUTTON_TEXT = "Увидеть подарок"
 SECRET_BUTTON_TEXT = "Секрет"
-MENU_BUTTON_TEXT = "Увидеть подарок"
+
+# Menu Button в чате с ботом: только стандартное меню команд, БЕЗ WebApp-кнопки «Увидеть подарок».
+# setChatMenuButton без chat_id меняет кнопку по умолчанию сразу для всех приватных чатов (и для посторонних тоже).
+MENU_BUTTON_COMMANDS: Dict[str, Any] = {"type": "commands"}
 
 # ── Доступ и белый список ───────────────────────────────────────────
 # Владельцы (admins): только им доступны кнопка/команды белого списка.
@@ -73,7 +77,7 @@ USERNAME_RE = re.compile(r"^[a-z0-9_]{5,32}$")
 PENDING_TTL_SECONDS = 900.0  # сколько владелец может вводить @Username после нажатия кнопки
 
 BOT_COMMANDS: List[Dict[str, str]] = [
-    {"command": "start", "description": "Увидеть подарок"},
+    {"command": "start", "description": "Запустить бота"},
 ]
 
 
@@ -824,7 +828,7 @@ def setup_bot(
     api: Optional[Callable[..., Any]] = None,
     env_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """getMe → getWebhookInfo → setMyCommands → setChatMenuButton (WebApp) → сохранить BOT_USERNAME в .env."""
+    """getMe → getWebhookInfo → setMyCommands → setChatMenuButton (только меню команд, без WebApp) → сохранить BOT_USERNAME."""
     call = api or api_call
     target_env = env_path or ENV_PATH
     me = call(token, "getMe")
@@ -833,17 +837,7 @@ def setup_bot(
     webhook_active = bool(hook.get("url")) if isinstance(hook, dict) else False
 
     call(token, "setMyCommands", {"commands": BOT_COMMANDS})
-    call(
-        token,
-        "setChatMenuButton",
-        {
-            "menu_button": {
-                "type": "web_app",
-                "text": MENU_BUTTON_TEXT,
-                "web_app": {"url": webapp_url},
-            }
-        },
-    )
+    set_commands_menu_button(token, api=call)
 
     if username:
         set_env_value("BOT_USERNAME", username, path=target_env)
@@ -853,30 +847,45 @@ def setup_bot(
         "username": username,
         "first_name": me.get("first_name"),
         "webapp_url": webapp_url,
-        "menu_button": MENU_BUTTON_TEXT,
+        "menu_button": MENU_BUTTON_COMMANDS["type"],
         "webhook_active": webhook_active,
     }
 
 
-def set_menu_button(
+def menu_button_payload() -> Dict[str, Any]:
+    """Payload для setChatMenuButton: {"menu_button": {"type": "commands"}} — без WebApp-кнопки."""
+    return {"menu_button": dict(MENU_BUTTON_COMMANDS)}
+
+
+def set_commands_menu_button(
     token: str,
-    webapp_url: str,
     *,
     api: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
+    """Снять WebApp-кнопку меню у всех: setChatMenuButton без chat_id → {"type": "commands"}.
+
+    Telegram не поддерживает разные Menu Button для разных пользователей в одном чате;
+    кнопка по умолчанию (chat_id не указан) действует для всех приватных чатов с ботом.
+    """
     call = api or api_call
-    call(
-        token,
-        "setChatMenuButton",
-        {
-            "menu_button": {
-                "type": "web_app",
-                "text": MENU_BUTTON_TEXT,
-                "web_app": {"url": webapp_url},
-            }
-        },
-    )
-    return {"menu_button": MENU_BUTTON_TEXT, "webapp_url": webapp_url}
+    payload = menu_button_payload()
+    call(token, "setChatMenuButton", payload)
+    return payload
+
+
+def get_menu_button(
+    token: str,
+    *,
+    chat_id: Any = None,
+    api: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Текущая Menu Button (getChatMenuButton). Без chat_id — кнопка по умолчанию для всех личек."""
+    call = api or api_call
+    payload: Dict[str, Any] = {}
+    if chat_id is not None:
+        payload["chat_id"] = chat_id
+    result = call(token, "getChatMenuButton", payload)
+    return result if isinstance(result, dict) else {"raw": result}
 
 
 # ── CLI ─────────────────────────────────────────────────────────────
@@ -888,7 +897,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Примеры:\n"
             "  python bot.py                     запустить бота (long polling)\n"
-            "  python bot.py --setup             проверить токен, настроить меню и команду /start\n"
+            "  python bot.py --setup             проверить токен, настроить команды и меню команд (без WebApp-кнопки)\n"
+            "  python bot.py --remove-menu       снять WebApp Menu Button: setChatMenuButton → {\"type\": \"commands\"}\n"
             "  python bot.py --send 123456789    отправить приглашение с кнопкой «Увидеть подарок»\n"
             "  python bot.py --get-me            проверить BOT_TOKEN\n"
             "  python bot.py --status            показать конфигурацию без секретов\n"
@@ -896,8 +906,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--get-me", action="store_true", help="проверить токен через getMe")
-    group.add_argument("--setup", action="store_true", help="getMe + команды + Menu Button + сохранить username")
-    group.add_argument("--set-menu", action="store_true", help="настроить только Menu Button (WebApp)")
+    group.add_argument("--setup", action="store_true", help="getMe + команды + меню команд (без WebApp-кнопки) + сохранить username")
+    group.add_argument("--remove-menu", action="store_true", help="снять WebApp Menu Button у всех (setChatMenuButton type=commands) и проверить getChatMenuButton")
+    group.add_argument("--menu-status", action="store_true", help="показать текущую Menu Button через getChatMenuButton")
     group.add_argument("--delete-webhook", action="store_true", help="снять webhook, чтобы заработал long polling")
     group.add_argument("--send", metavar="CHAT_ID", help="отправить приглашение с кнопкой «Увидеть подарок» в чат CHAT_ID")
     group.add_argument("--status", action="store_true", help="показать конфигурацию (без секретов)")
@@ -931,6 +942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"WHITELIST_PATH: {store.path}" + ("" if store.path.exists() else " (файла ещё нет)"))
         ids = sorted(allowed_user_ids())
         print("ALLOWED_USER_IDS: " + (", ".join(str(i) for i in ids) if ids else "—"))
+        print("Menu Button: type=commands (WebApp-кнопка не используется; живая проверка: python bot.py --menu-status)")
         return 0
 
     if args.whitelist_list:
@@ -965,7 +977,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         method, payload = build_offer_message(chat_id, url)
         print(method, json.dumps(payload, ensure_ascii=False))
         print("admin_offer", json.dumps(build_offer_message(chat_id, url, admin=True)[1], ensure_ascii=False))
-        print("setChatMenuButton", json.dumps({"menu_button": {"type": "web_app", "text": MENU_BUTTON_TEXT, "web_app": {"url": url}}}, ensure_ascii=False))
+        print("setChatMenuButton", json.dumps(menu_button_payload(), ensure_ascii=False))
         return 0
 
     try:
@@ -989,19 +1001,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             info = setup_bot(token, webapp_url)
             print(f"✅ Бот: @{info['username']} (id={info['id']})")
             print(f"✅ Mini App URL: {webapp_url}")
-            print(f"✅ Menu Button: WebApp «{MENU_BUTTON_TEXT}»")
-            print("✅ Команды: /start")
+            print("✅ Menu Button: меню команд (type=commands), WebApp-кнопка «Увидеть подарок» не ставится")
+            print("✅ Команды: /start — Запустить бота")
             if info.get("webhook_active"):
                 print("⚠️ У бота активен webhook (например, Livegram) — он мешает polling. Сними: python bot.py --delete-webhook")
             print(f"👉 Открой бота: https://t.me/{info['username']}")
             print("Дальше: запусти `python bot.py` и нажми /start (или сразу `python bot.py --send <chat_id>`).")
             return 0
 
-        if args.set_menu:
-            webapp_url = get_webapp_url()
-            set_menu_button(token, webapp_url)
-            print(f"✅ Menu Button настроена: WebApp «{MENU_BUTTON_TEXT}» → {webapp_url}")
-            return 0
+        if args.remove_menu:
+            payload = set_commands_menu_button(token)
+            actual = get_menu_button(token)
+            print("✅ setChatMenuButton:", json.dumps(payload, ensure_ascii=False))
+            print("ℹ️ getChatMenuButton:", json.dumps(actual, ensure_ascii=False))
+            if actual.get("type") in ("commands", "default") and "web_app" not in actual:
+                print("✅ Menu Button снята: WebApp-кнопки «Увидеть подарок» больше нет (у всех личек с ботом — меню команд)")
+                return 0
+            print("⚠️ getChatMenuButton всё ещё возвращает не commands/default — проверь кнопку вручную", file=sys.stderr)
+            return 1
+
+        if args.menu_status:
+            actual = get_menu_button(token)
+            print("getChatMenuButton:", json.dumps(actual, ensure_ascii=False))
+            if actual.get("type") in ("commands", "default") and "web_app" not in actual:
+                print("✅ WebApp-кнопки меню нет (type=" + str(actual.get("type")) + ")")
+                return 0
+            print("⚠️ У бота всё ещё установлена WebApp-кнопка меню", file=sys.stderr)
+            return 1
 
         if args.send:
             webapp_url = get_webapp_url()

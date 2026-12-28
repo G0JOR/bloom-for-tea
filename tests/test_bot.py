@@ -84,6 +84,8 @@ class FakeApi:
         self.next_id += 1
         if method == "getWebhookInfo":
             return {"url": "", "pending_update_count": 0}
+        if method == "getChatMenuButton":
+            return {"type": "commands"}
         if method == "sendMessage":
             return {"message_id": self.next_id, "chat": {"id": (payload or {}).get("chat_id")}}
         return True
@@ -138,7 +140,10 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(bot.OFFER_TEXT_HTML, GREETING_HTML)
         self.assertEqual(bot.OFFER_BUTTON_TEXT, BUTTON)
         self.assertEqual(bot.SECRET_BUTTON_TEXT, SECRET_BUTTON)
-        self.assertEqual(bot.MENU_BUTTON_TEXT, BUTTON)
+        # Menu Button «Увидеть подарок» (WebApp) полностью убрана: только меню команд.
+        self.assertFalse(hasattr(bot, "MENU_BUTTON_TEXT"))
+        self.assertEqual(bot.MENU_BUTTON_COMMANDS, {"type": "commands"})
+        self.assertEqual(bot.BOT_COMMANDS, [{"command": "start", "description": "Запустить бота"}])
 
     def test_secret_view_url_preserves_existing_query(self):
         self.assertEqual(bot.secret_view_url(URL), SECRET_URL)
@@ -618,15 +623,17 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(info["username"], "for_my_girl_ai")
         self.assertEqual(info["webapp_url"], URL)
         self.assertFalse(info["webhook_active"])
+        self.assertEqual(info["menu_button"], "commands")
         self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
 
         commands = api.payloads("setMyCommands")[0]["commands"]
-        self.assertEqual(commands, [{"command": "start", "description": BUTTON}])
+        self.assertEqual(commands, [{"command": "start", "description": "Запустить бота"}])
 
-        menu = api.payloads("setChatMenuButton")[0]["menu_button"]
-        self.assertEqual(menu["type"], "web_app")
-        self.assertEqual(menu["text"], BUTTON)
-        self.assertEqual(menu["web_app"]["url"], URL)
+        menu_payload = api.payloads("setChatMenuButton")[0]
+        self.assertEqual(menu_payload, {"menu_button": {"type": "commands"}})
+        dumped = json.dumps(menu_payload, ensure_ascii=False)
+        self.assertNotIn("web_app", dumped)
+        self.assertNotIn(BUTTON, dumped)
 
         saved = env_file.read_text(encoding="utf-8")
         self.assertIn("BOT_USERNAME=for_my_girl_ai", saved)
@@ -641,13 +648,49 @@ class BotTestCase(unittest.TestCase):
         info = bot.setup_bot(TOKEN, URL, api=api, env_path=self.tmp_path / ".env")
         self.assertTrue(info["webhook_active"])
 
-    def test_set_menu_button_only(self):
+    def test_commands_menu_button_only_no_webapp(self):
         api = FakeApi()
-        bot.set_menu_button(TOKEN, URL, api=api)
+        res = bot.set_commands_menu_button(TOKEN, api=api)
         self.assertEqual(api.methods(), ["setChatMenuButton"])
-        menu = api.payloads("setChatMenuButton")[0]["menu_button"]
-        self.assertEqual(menu["text"], BUTTON)
-        self.assertEqual(menu["web_app"]["url"], URL)
+        payload = api.payloads("setChatMenuButton")[0]
+        self.assertEqual(payload, {"menu_button": {"type": "commands"}})
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("web_app", dumped)
+        self.assertNotIn(BUTTON, dumped)
+        self.assertNotIn("chat_id", payload)  # без chat_id = кнопка по умолчанию для всех личек (включая посторонних)
+        self.assertEqual(res, {"menu_button": {"type": "commands"}})
+        self.assertFalse(hasattr(bot, "set_menu_button"), "старый метод установки WebApp-кнопки удалён")
+
+    def test_menu_button_payload_and_get_menu_button(self):
+        self.assertEqual(bot.menu_button_payload(), {"menu_button": {"type": "commands"}})
+        api = FakeApi()
+        res = bot.get_menu_button(TOKEN, api=api)
+        self.assertEqual(api.methods(), ["getChatMenuButton"])
+        self.assertEqual(api.payloads("getChatMenuButton")[0], {})
+        self.assertEqual(res, {"type": "commands"})
+        api = FakeApi({"getChatMenuButton": {"type": "web_app", "text": BUTTON, "web_app": {"url": URL}}})
+        res = bot.get_menu_button(TOKEN, chat_id=777, api=api)
+        self.assertEqual(api.payloads("getChatMenuButton")[0], {"chat_id": 777})
+        self.assertEqual(res["type"], "web_app")
+
+    def test_updates_never_set_menu_button_or_commands(self):
+        # Ни /start, ни обычные сообщения, ни callback-и не должны трогать Menu Button / команды.
+        updates = [
+            make_message("/start"),
+            make_message("привет"),
+            make_message("/start", user_id=501, username="Lia_Friend"),
+            make_message("/start", user_id=900, username="SomeStranger"),
+            make_callback("menu"),
+            make_callback("wl:add"),
+        ]
+        self.store.add("lia_friend")
+        for update in updates:
+            api = FakeApi()
+            self.handle(api, update)
+            allowed = {"sendMessage", "answerCallbackQuery"}
+            self.assertTrue(set(api.methods()) <= allowed, f"only replies expected for {update}, got {api.methods()}")
+            self.assertNotIn("setChatMenuButton", api.methods(), f"no menu button on {update}")
+            self.assertNotIn("setMyCommands", api.methods(), f"no setMyCommands on {update}")
 
     def test_delete_webhook_when_active(self):
         api = FakeApi({"getWebhookInfo": {"url": "https://livegram.io/_run/bot/secret", "pending_update_count": 0}, "deleteWebhook": True})
@@ -738,7 +781,11 @@ class BotTestCase(unittest.TestCase):
         self.assertIn(SECRET_BUTTON, text)
         self.assertIn('"web_app": {"url": "' + URL + '"}', text)
         self.assertIn('"web_app": {"url": "' + SECRET_URL + '"}', text)
-        self.assertIn("setChatMenuButton", text)
+        menu_lines = [ln for ln in text.splitlines() if ln.startswith("setChatMenuButton")]
+        self.assertEqual(len(menu_lines), 1)
+        self.assertEqual(menu_lines[0], 'setChatMenuButton {"menu_button": {"type": "commands"}}')
+        self.assertNotIn("web_app", menu_lines[0])
+        self.assertNotIn(BUTTON, menu_lines[0])
 
     def test_main_send_success(self):
         os.environ["BOT_TOKEN"] = TOKEN
@@ -775,6 +822,68 @@ class BotTestCase(unittest.TestCase):
         self.assertEqual(api.methods(), ["getMe", "getWebhookInfo", "setMyCommands", "setChatMenuButton"])
         self.assertIn("BOT_USERNAME=for_my_girl_ai", env_file.read_text(encoding="utf-8"))
         self.assertIn("https://t.me/for_my_girl_ai", out.getvalue())
+        self.assertEqual(api.payloads("setChatMenuButton")[0], {"menu_button": {"type": "commands"}})
+        self.assertIn("WebApp-кнопка «Увидеть подарок» не ставится", out.getvalue())
+
+    def test_main_remove_menu_sets_commands_and_verifies_get_chat_menu_button(self):
+        os.environ["BOT_TOKEN"] = TOKEN
+        api = FakeApi()
+        out = io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out):
+                code = bot.main(["--remove-menu"])
+        self.assertEqual(code, 0)
+        self.assertEqual(api.methods(), ["setChatMenuButton", "getChatMenuButton"])
+        self.assertEqual(api.payloads("setChatMenuButton")[0], {"menu_button": {"type": "commands"}})
+        self.assertEqual(api.payloads("getChatMenuButton")[0], {})
+        text = out.getvalue()
+        self.assertIn('"type": "commands"', text)
+        self.assertIn("WebApp-кнопки «Увидеть подарок» больше нет", text)
+        self.assertNotIn("web_app", text)
+
+    def test_main_remove_menu_fails_if_web_app_button_still_active(self):
+        os.environ["BOT_TOKEN"] = TOKEN
+        api = FakeApi({"getChatMenuButton": {"type": "web_app", "text": BUTTON, "web_app": {"url": URL}}})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = bot.main(["--remove-menu"])
+        self.assertEqual(code, 1)
+        self.assertIn("всё ещё возвращает не commands/default", err.getvalue())
+
+    def test_main_menu_status_reports_current_button(self):
+        os.environ["BOT_TOKEN"] = TOKEN
+        api = FakeApi({"getChatMenuButton": {"type": "web_app", "text": BUTTON, "web_app": {"url": URL}}})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = bot.main(["--menu-status"])
+        self.assertEqual(code, 1)
+        self.assertIn('"type": "web_app"', out.getvalue())
+        self.assertIn("WebApp-кнопка меню", err.getvalue())
+
+        api = FakeApi()  # getChatMenuButton → {"type": "commands"}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(bot, "api_call", side_effect=api):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = bot.main(["--menu-status"])
+        self.assertEqual(code, 0)
+        self.assertEqual(api.methods(), ["getChatMenuButton"])
+        self.assertIn("WebApp-кнопки меню нет", out.getvalue())
+
+    def test_set_menu_flag_is_gone_and_workflow_removes_menu_at_start(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                bot.main(["--set-menu"])
+        self.assertEqual(ctx.exception.code, 2)  # argparse: unrecognized arguments
+        wf = (ROOT / ".github" / "workflows" / "bot-online.yml").read_text(encoding="utf-8")
+        self.assertIn("python bot.py --remove-menu", wf, "cloud workflow must reset menu button to commands at start")
+        self.assertNotIn('"type": "web_app"', wf)
+        self.assertNotIn("Увидеть подарок", wf)
+        src = (ROOT / "bot.py").read_text(encoding="utf-8")
+        self.assertNotIn("MENU_BUTTON_TEXT", src)
+        self.assertNotIn("set_menu_button", src)
 
     def test_main_setup_warns_about_active_webhook(self):
         os.environ["BOT_TOKEN"] = TOKEN
